@@ -970,6 +970,78 @@
 
 <!-- The live views of whatever module is on screen, rendered inside the doc
      pane so the reach diagram's hover and trace keep the host they need. -->
+{#snippet gloomTitle()}
+  {#if doc}
+    <!-- The gloom's name is the note's title: it is the one line of it you wrote
+         as a heading. It sat in the band beside + New Gloom, where it read as one
+         more label in the chrome. -->
+    <div class="gtitle" class:named class:unnamed={!doc.title && renaming === null}>
+      {#if renaming !== null}
+        <input
+          class="gname"
+          bind:value={renaming}
+          bind:this={renameEl}
+          spellcheck="false"
+          placeholder="Name this gloom — what are you trying to understand?"
+          onblur={commitRename}
+          onkeydown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commitRename();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              renaming = null;
+            }
+            e.stopPropagation();
+          }}
+        />
+      {:else}
+        <button class="gname" onclick={startRename} title="Rename this gloom">
+          {doc.title || "Unnamed gloom"}<i>✎</i>
+        </button>
+      {/if}
+
+      <!-- Tags sit with the name, because they are part of what this gloom is
+           called. Each carries a hue derived from its own text. -->
+      <span class="gtags">
+        {#each tags as t (t)}
+          <button
+            class="gtag"
+            style="--hue:{tagHue(t)}"
+            title="Remove this tag"
+            onclick={() => saveTags(withoutTag(tags, t))}
+          >
+            {t}<i>×</i>
+          </button>
+        {/each}
+        {#if tagging}
+          <input
+            class="gtagin"
+            bind:this={tagInput}
+            bind:value={tagDraft}
+            placeholder="tag…"
+            spellcheck="false"
+            onblur={commitTag}
+            onkeydown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                commitTag();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                tagDraft = "";
+                tagging = false;
+              }
+              e.stopPropagation();
+            }}
+          />
+        {:else}
+          <button class="gtag add" onclick={() => (tagging = true)} title="Add a tag">+</button>
+        {/if}
+      </span>
+    </div>
+  {/if}
+{/snippet}
+
 {#snippet exploreSections()}
   {#if file}
     <ExploreSections
@@ -1152,8 +1224,6 @@
         <div
           class="gloombar"
           class:arriving={!!doc}
-          class:named
-          class:unnamed={!!doc && !doc.title && renaming === null}
         >
           <!-- The ways around the knowledge base come first, where the band starts:
                they are the same whatever gloom you are in, so they get a fixed
@@ -1179,71 +1249,6 @@
           >
             + New Gloom
           </button>
-          {#if doc}
-            <span class="gsep"></span>
-            {#if renaming !== null}
-              <input
-                class="gname"
-                bind:value={renaming}
-                bind:this={renameEl}
-                spellcheck="false"
-                placeholder="Name this gloom — what are you trying to understand?"
-                onblur={commitRename}
-                onkeydown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    commitRename();
-                  } else if (e.key === "Escape") {
-                    e.preventDefault();
-                    renaming = null;
-                  }
-                  e.stopPropagation();
-                }}
-              />
-            {:else}
-              <button class="gname" onclick={startRename} title="Rename this gloom">
-                {doc.title || "Unnamed gloom"}<i>✎</i>
-              </button>
-            {/if}
-
-            <!-- Tags sit with the name, because they are part of what this gloom is
-                 called. Each carries a hue derived from its own text. -->
-            <span class="gtags">
-              {#each tags as t (t)}
-                <button
-                  class="gtag"
-                  style="--hue:{tagHue(t)}"
-                  title="Remove this tag"
-                  onclick={() => saveTags(withoutTag(tags, t))}
-                >
-                  {t}<i>×</i>
-                </button>
-              {/each}
-              {#if tagging}
-                <input
-                  class="gtagin"
-                  bind:this={tagInput}
-                  bind:value={tagDraft}
-                  placeholder="tag…"
-                  spellcheck="false"
-                  onblur={commitTag}
-                  onkeydown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      commitTag();
-                    } else if (e.key === "Escape") {
-                      e.preventDefault();
-                      tagDraft = "";
-                      tagging = false;
-                    }
-                    e.stopPropagation();
-                  }}
-                />
-              {:else}
-                <button class="gtag add" onclick={() => (tagging = true)} title="Add a tag">+</button>
-              {/if}
-            </span>
-          {/if}
 
           <span class="spacer"></span>
 
@@ -1396,6 +1401,7 @@
             onreading={(on) => (readingNow = on)}
             onside={(v) => (paneSide = v)}
             explore={exploreSections}
+            titlebar={gloomTitle}
           />
         </div>
       </div>
@@ -1535,46 +1541,61 @@
     color: color-mix(in srgb, var(--read) 55%, var(--gloom-ink));
   }
 
+  /* The gloom's title, under the note's controls. Same serif as everywhere a
+     gloom's name is shown, now at a title's size and in the paper's own ink;
+     tags beside it as before. Paper, not ink: it belongs to the note. */
+  .gtitle {
+    flex: none;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    padding: 12px 18px 10px;
+    background: var(--doc-bg);
+    border-bottom: 1px solid var(--doc-line);
+    transition: background 0.3s ease;
+  }
   .gname {
     position: relative;
+    flex: 0 1 auto;
+    min-width: 0;
     font-family: var(--serif);
-    font-size: 16.5px;
-    font-weight: 500;
+    font-size: 22px;
+    font-weight: 600;
+    line-height: 1.25;
     letter-spacing: 0;
     text-align: left;
-    /* Near-white on the ink: a masthead's title. The original `color: var(--fg)`
-       sat further down this same rule and quietly won — one declaration block,
-       two colours, and the later one always takes it. */
-    color: var(--gloom-ink);
-    max-width: 620px;
-    min-width: 240px;
+    color: var(--doc-fg);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     background: transparent;
     border: 1px solid transparent;
     border-radius: 5px;
-    padding: 3px 8px;
+    /* The negative margin keeps the text's left edge on the prose's, with room
+       for the hover frame around it. */
+    margin-left: -8px;
+    padding: 1px 8px;
     cursor: text;
   }
   .gname i {
     font-style: normal;
+    font-weight: 400;
     margin-left: 8px;
     opacity: 0;
-    font-size: 12px;
-    color: var(--gloom);
+    font-size: 13px;
+    color: var(--gloom-deep);
   }
-  /* On ink, "you can edit this" is a lift, not a tint: white at 8% is the only
-     hover that works on a dark surface without inventing a second colour. */
   .gname:hover {
-    border-color: color-mix(in srgb, white 18%, transparent);
-    background: color-mix(in srgb, white 8%, transparent);
+    border-color: var(--doc-line);
+    background: color-mix(in srgb, var(--doc-fg) 4%, transparent);
   }
   .gname:hover i {
     opacity: 1;
   }
   /* A tag is a small, coloured, removable word. The hue comes from the text, so
-     `retry` is the same colour in the band, on home and in the library. */
+     `retry` is the same colour here and in the Hub; the lightness follows the
+     surface, as the Hub's tags do. */
   .gtags {
     display: flex;
     align-items: center;
@@ -1593,9 +1614,14 @@
     padding: 3px 7px;
     border-radius: 999px;
     cursor: pointer;
+    color: oklch(0.45 0.12 var(--hue));
+    background: oklch(0.45 0.12 var(--hue) / 0.1);
+    border: 1px solid oklch(0.45 0.12 var(--hue) / 0.3);
+  }
+  :global(.dark) .gtag {
     color: oklch(0.86 0.09 var(--hue));
-    background: oklch(0.86 0.09 var(--hue) / 0.16);
-    border: 1px solid oklch(0.86 0.09 var(--hue) / 0.4);
+    background: oklch(0.86 0.09 var(--hue) / 0.14);
+    border-color: oklch(0.86 0.09 var(--hue) / 0.4);
   }
   .gtag i {
     font-style: normal;
@@ -1606,52 +1632,46 @@
     opacity: 0.8;
   }
   .gtag.add {
-    color: var(--gloom-dim);
+    color: var(--fg-faint);
     background: transparent;
     border-style: dashed;
-    border-color: color-mix(in srgb, white 22%, transparent);
+    border-color: var(--doc-line);
     padding: 3px 8px;
   }
   .gtag.add:hover {
-    color: var(--gloom-ink);
-    border-color: color-mix(in srgb, white 40%, transparent);
+    color: var(--doc-fg);
+    border-color: var(--fg-faint);
   }
   .gtagin {
     width: 88px;
     font: inherit;
     font-family: var(--mono);
     font-size: 10px;
-    color: var(--gloom-ink);
-    background: color-mix(in srgb, white 10%, transparent);
-    border: 1px solid var(--gloom);
+    color: var(--doc-fg);
+    background: transparent;
+    border: 1px solid var(--gloom-deep);
     border-radius: 999px;
     padding: 3px 8px;
     outline: none;
   }
 
-  /* Still carrying the name its module gave it: greyed, because it is a
-     placeholder that happens to be true rather than something you decided — and
-     the colour is what a named gloom earns. */
-  .gloombar.unnamed .gname {
-    color: var(--gloom-dim);
+  /* An unnamed gloom from before names were required: greyed, because the
+     placeholder is not something you decided. */
+  .gtitle.unnamed .gname {
+    color: var(--fg-faint);
     font-style: italic;
+    font-weight: 400;
   }
-  /* Editing happens in place, not in a box. A white field dropped into a tinted
-     band is a form appearing in the middle of the chrome — and the name is one
-     line of prose, so while you change it, it should look like the line it
-     already was, with a rule underneath saying it is live. */
+  /* Editing happens in place, not in a box: the title keeps looking like the
+     title, with a rule under it saying it is live. */
   input.gname {
-    text-align: left;
+    flex: 1 1 320px;
     background: transparent;
     border: 0;
-    border-bottom: 2px solid var(--gloom);
+    border-bottom: 2px solid var(--gloom-deep);
     border-radius: 0;
-    color: var(--gloom-ink);
     outline: none;
-    padding: 2px 8px 1px;
-    /* Wide enough for a sentence, and it must not resize as you type: a field
-       that grows under the caret moves the text you are reading. */
-    width: min(620px, 46vw);
+    padding: 1px 8px 0;
   }
   /* A gloom opens by settling into place: the band is the first thing that says
      *which* journey you are in, and it arriving from above is what makes the
@@ -1745,7 +1765,7 @@
      and for the same reason: this is a state you just caused, and a state you
      caused is the one place a small reward is honest. It does not persist,
      because a permanent underline would be a decoration rather than an event. */
-  .gloombar.named .gname::after {
+  .gtitle.named .gname::after {
     content: "";
     position: absolute;
     left: 8px;
@@ -1753,7 +1773,7 @@
     bottom: 1px;
     height: 2px;
     border-radius: 1px;
-    background: var(--gloom);
+    background: var(--gloom-deep);
     transform-origin: left center;
     animation: nameWipe var(--trace) var(--ease-out) both;
   }
@@ -1786,7 +1806,7 @@
 
     /* The wipe becomes a rule that appears and fades: the *event* survives, only
        the travel is dropped. Deleting it would take the signal with it. */
-    .gloombar.named .gname::after {
+    .gtitle.named .gname::after {
       animation: nameHold var(--trace) ease both;
     }
     @keyframes nameHold {
@@ -1800,7 +1820,7 @@
     }
   }
   input.gname::placeholder {
-    color: var(--gloom-dim);
+    color: var(--fg-faint);
     font-weight: 400;
   }
   .titlebar {
@@ -2492,15 +2512,6 @@
       transform: scale(1.06, 1.3);
       opacity: 0.5;
     }
-  }
-  /* Between the actions and the name: a hairline, so the name reads as the
-     start of its own thing rather than a third button. */
-  .gsep {
-    flex: none;
-    width: 1px;
-    height: 18px;
-    margin: 0 2px;
-    background: color-mix(in srgb, white 16%, transparent);
   }
   .bandwrap {
     position: relative;

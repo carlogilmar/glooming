@@ -24,6 +24,7 @@
     onreading,
     onside,
     explore,
+    titlebar,
     opened = 0,
     gloom = true,
   }: {
@@ -81,6 +82,12 @@
      * same geometry it did before they existed.
      */
     explore?: import("svelte").Snippet;
+    /**
+     * The gloom's name and tags, as the note's title — under the controls, above
+     * the prose, on the Gloom side only. A snippet because the shell owns renaming
+     * and tagging; this pane only decides where it goes.
+     */
+    titlebar?: import("svelte").Snippet;
     /**
      * Bumped whenever a *different* reading is opened.
      *
@@ -404,7 +411,7 @@
     const end = parseInt(row.dataset.end ?? String(start), 10) || start;
     // A reference with no arity selects every arity, so a chip may carry several
     // spans.
-    const spans = rangesOf(row) ?? [{ start, end }];
+    const spans = wholeModule(row) ? [] : (rangesOf(row) ?? [{ start, end }]);
 
     // A reference can point into any module of the project, so the pane has to
     // be showing the right file before the span means anything.
@@ -422,6 +429,15 @@
     else focus.set(sig, spans);
     return true;
   }
+
+  /**
+   * A reference to a module itself (`Weather.Pipeline`) opens its file and
+   * selects nothing. It carries the `defmodule` line so it is a step read mode
+   * can walk, but highlighting that one line — and dimming the rest — claimed
+   * the module *is* its first line. With no spans, `focus.sig` still names it, so
+   * the chip is marked current; the code pane has nothing to dim or scroll to.
+   */
+  const wholeModule = (el: HTMLElement) => el.classList.contains("mod");
 
   /** `12-17,24-26` → two spans. Null when the element carries none. */
   function rangesOf(el: HTMLElement): { start: number; end: number }[] | null {
@@ -963,7 +979,7 @@
       if (start > 0) {
         activeRef = Number(ref.dataset.ref ?? -1);
         const path = ref.dataset.path ?? current;
-        const spans = rangesOf(ref) ?? [{ start, end }];
+        const spans = wholeModule(ref) ? [] : (rangesOf(ref) ?? [{ start, end }]);
         // A reading crosses files, so a step may be a file swap and a selection.
         // The swap goes first — a span means nothing over the wrong source — and
         // `focus.step` is told the path so it can skip the crossfade, which has
@@ -1005,7 +1021,8 @@
    * makes the click a move within the reading rather than a detour out of it.
    */
   function alignReading(clicked?: HTMLElement | null) {
-    if (!reading || !body || !focus.active) return;
+    // `focus.sig` alone counts: a module reference selects no lines.
+    if (!reading || !body || !focus.sig) return;
 
     // Prefer the reference that was actually clicked. Falling back to a search by
     // name lands on the first one carrying that signature, which is why clicking a
@@ -1261,8 +1278,11 @@
     }
     // Chips are not: the same name can appear in five paragraphs, and only the
     // one being read is current.
+    // A module chip is current with no lines selected — it selects none — so
+    // for it the name is enough.
     for (const el of container.querySelectorAll<HTMLElement>(".doc code.ref[data-ref]")) {
-      el.classList.toggle("active", focus.active && el.dataset.ref === String(activeRef));
+      const on = focus.active || (!!sig && wholeModule(el) && el.dataset.sig === sig);
+      el.classList.toggle("active", on && el.dataset.ref === String(activeRef));
     }
     for (const host of reachHosts()) litReach(host, null);
   });
@@ -1324,13 +1344,14 @@
           class:on={reading}
           onclick={toggleReading}
           title={reading
-            ? "Glooming — the code follows your prose. Click, ⌘R or esc to stop"
+            ? "Stop glooming — back to the note (⌘R or esc)"
             : "Gloom: walk the code in the order your prose takes it (⌘R)"}
         >
-          <!-- The verb when it is something you can do, its present continuous
-               while you are doing it: ▷ Gloom, ▶ Glooming. One label for both
-               read as a command in both states. -->
-          {reading ? "▶ Glooming" : "▷ Gloom"}
+          <!-- What the click does, like a player's button: ▷ Gloom starts it,
+               ■ Stop ends it. It said ▶ Glooming while running, which named the
+               state you were already in and left the way out unsaid. The
+               trigger band's tag still says Glooming — that is the state. -->
+          {reading ? "■ Stop" : "▷ Gloom"}
         </button>
       {/if}
       <span class="spacer"></span>
@@ -1350,6 +1371,10 @@
   <!-- Two regions, one shown at a time. `body` — what read mode measures and
        what the scroll handler listens to — is the NOTE's scroller, so every
        measurement in here still describes the thing being read. -->
+  {#if showNote && titlebar}
+    {@render titlebar()}
+  {/if}
+
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     class="panebody"

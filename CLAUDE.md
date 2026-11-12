@@ -439,7 +439,7 @@ a note is not navigating.
 | `` `MyApp.Billing.to_cents/1` `` | narrowed to one arity |
 | `` `MyApp.Billing.charge/2:3-6` `` | lines 3–6 of the function, counted from its first line |
 | `` `to_cents/1` `` | **not a reference** — plain inline code |
-| `` `Weather.Pipeline` `` | the module itself — a step that opens it |
+| `` `Weather.Pipeline` `` | the module itself — a step that opens it and selects nothing |
 
 **The text stores the full name; the chip shows the shortest unique one.**
 `moduleLabels` gives each module the shortest dot-suffix that names it uniquely in
@@ -467,6 +467,12 @@ wherever you stand.
 tells the shell which file to read (`namedPaths`, from the index), so a note can
 reference a dozen modules and read mode walks all of them without one being opened
 first.
+
+**A module reference selects no lines.** It carries the `defmodule` line so read
+mode can walk it, but highlighting that line and dimming the rest claimed the
+module *is* its first line. `wholeModule` (the chip's `mod` class) gives it no
+spans: the file opens, `focus.sig` names the module so the chip is still marked
+current, and the code pane has nothing to dim or scroll to.
 
 **Lines inside a function replace line ranges.** Counted from the first clause's
 `def`, so edits elsewhere cannot move them; past the function's last line they
@@ -542,10 +548,18 @@ pushed darker to be legible at all. Four tokens, because a dark surface needs it
 own ink and its own muted grey: `--gloom`, `--gloom-bg`, `--gloom-ink`,
 `--gloom-dim`.
 
-**One line: `⌂ Hub` and `+ New Gloom`, a hairline, the name and its tags, then the
-wordmark at the right end** — HUB, GLOOM or WOOP, the Woop's in its warm hue. A title is the first thing after the actions, not the
-middle of the line — centring it needed a three-column grid and 56px of height to
-hold a stacked caption, and bought nothing. A file count lived on the right
+**One line: `⌂ Hub` and `+ New Gloom`, then the wordmark at the right end** — HUB,
+GLOOM or WOOP, the Woop's in its warm hue.
+
+**The gloom's name is the note's title, not the band's.** It sat in the band after
+the actions, where it read as one more label in the chrome; it is now a row under
+the Gloom's controls and above the prose (`.gtitle`, the `titlebar` snippet the
+shell hands `DocPane` — the shell owns renaming and tagging, the pane only places
+it), in the serif at 22px in the paper's ink, with the tags beside it. On the Gloom
+side only: the Woop is about the code, not the note. A fixed row rather than the
+first line of the prose, because read mode's lead-in sits at the top of the
+scroller and measures from it. Before the band, centring the title needed a
+three-column grid and 56px of height, and bought nothing. A file count lived on the right
 briefly and was cut, then the gloom's set of files went altogether.
 
 **`GLOOM` is lettering, not a badge.** Condensed and tracked out at `0.28em` in
@@ -557,17 +571,15 @@ would work, if Oswald should be certain rather than likely. Tracking also adds i
 gap after the *last* letter, so the word carries `margin-right: -0.28em` or it
 floats off the edge.
 
-**The name is near-white on the ink**, which is the only thing in either pane set
-that way — a masthead's title, not a label. An unnamed gloom stays `--gloom-dim`
-and italic: the white is what naming it earns. Measured on the band: **12.5:1**
-light and **15.6:1** dark for the name, 7.6/9.5 for the wordmark, 6.2/7.8 for the
-invitation. Hover is white at 8%, because on a dark surface "you can edit this" is
-a lift rather than a tint, and a tint would have meant inventing a second colour.
+**The name is in the paper's ink, at a title's size** (`--doc-fg`, 22px, 600),
+since it moved off the band into the note. (On the band it was near-white on the
+ink, 12.5:1 / 15.6:1.) An unnamed gloom is `--fg-faint` and italic. Hover is a 4%
+tint with a `--doc-line` frame.
 
-**Renaming happens in place, not in a box.** A white input dropped into a tinted
-band is a form appearing in the middle of the chrome. The field is transparent
-with a `--gloom` rule under it, so the name looks like the line of prose it
-already was and the rule is what says it is live.
+**Renaming happens in place, not in a box.** The field is transparent with a
+`--gloom-deep` rule under it, so the title looks like the title it already was and
+the rule is what says it is live. Naming it draws one wipe under it, in
+`--gloom-deep` — the bright `--gloom` is for ink and is 2.2:1 on paper.
 
 **The name is set in a serif.** `--serif` is a system stack (`ui-serif` → New
 York → Georgia); the app is offline and its CSP blocks a webfont, so nothing is
@@ -577,8 +589,8 @@ same serif is used wherever a gloom's name is *shown* — the Hub's rows, its qu
 look, a topic's heading — so it is recognisable as the same thing; filenames and
 paths stay mono and sans, because they are data rather than something you wrote.
 
-**A gloom has a name, and it is `docs.title`** — empty until you give it one. Click
-the name to rename it, `↵` to commit, `esc` to throw the edit away.
+**A gloom has a name, and it is `docs.title`** — required (below). Click
+the title to rename it, `↵` to commit, `esc` to throw the edit away.
 
 **A gloom is named before it exists.** `⌘N`, `+ New Gloom` and the Hub's start
 all open `NewGloomModal` — *What are you trying to understand?*, the name set in
@@ -1548,9 +1560,10 @@ the text nearly vanishes.
 The window title and the brand in the title strip say **Glooming**, set in
 `--display` — the same wordmark home carries, so the two agree.
 
-**The read-mode button is `▷ Gloom`, and `▶ Glooming` while it runs** — the verb
-when it is something you can do, its present continuous while you are doing it;
-the trigger band's tag says *Glooming* too. *Gloom* is the verb: to explore a
+**The read-mode button is `▷ Gloom`, and `■ Stop` while it runs** — what the
+click does, like a player's button. It said `▶ Glooming` while running, which
+named the state you were already in and left the way out unsaid; the trigger
+band's tag still says *Glooming*, because that is the state. *Gloom* is the verb: to explore a
 codebase by walking your own prose through it. It was `▷ LGTM` while a gloom was
 a review of one change, named for the verdict at the end of the pass; once the
 project became the unit there is no change to approve, and the verb that names
