@@ -5,6 +5,7 @@
   import { focus } from "$lib/stores/focus.svelte";
   import { displaySig, locate } from "$lib/select";
   import { assertionLines } from "$lib/explore";
+  import { selectionRef } from "$lib/diagram";
   import type { AssertKind } from "$lib/ipc";
   import { writeText } from "@tauri-apps/plugin-clipboard-manager";
   import FontStepper from "$lib/components/FontStepper.svelte";
@@ -23,6 +24,7 @@
     trail = { back: false, forward: false },
     onback,
     onforward,
+    onnode,
   }: {
     source: string;
     lang: string | null;
@@ -39,7 +41,28 @@
     trail?: { back: boolean; forward: boolean };
     onback?: () => void;
     onforward?: () => void;
+    /**
+     * A diagram gloom is open: what you select here can become a node. Set by
+     * the shell only then, so a text gloom's code pane offers nothing new.
+     */
+    onnode?: (ref: string) => void;
   } = $props();
+
+  /**
+   * What *Create new node* would add: the lines you selected (⇧-click or a drag
+   * in the gutter), else the cursor's line, as a reference inside their
+   * function — or the selected function. Lines outside every function cannot be
+   * a reference, and the button says so instead.
+   */
+  const nodeCandidate = $derived(
+    onnode
+      ? selectionRef(outline?.modules ?? [], {
+          sig: focus.sig,
+          ranges: focus.ranges,
+          cursor: focus.cursorLine,
+        })
+      : null,
+  );
 
   let body = $state<HTMLDivElement | null>(null);
   let blame = $state<BlameLine[]>([]);
@@ -758,6 +781,10 @@
       dragged = false;
       return;
     }
+    if (textPicked) {
+      textPicked = false;
+      return;
+    }
 
     // A drag that selects text ends in a click; don't treat that as a click.
     if (window.getSelection()?.toString()) return;
@@ -841,6 +868,17 @@
    * them the natural place for "select these lines", exactly as in an editor.
    */
   let dragFrom: number | null = null;
+  /** A text drag became a line range, so the click that ends it is not a click. */
+  let textPicked = false;
+  /**
+   * A press on the code itself (not the gutter): the line it began on. While the
+   * drag stays on that line it is a text selection — a word to copy. The moment
+   * it crosses into another line it becomes a line range, drawn live in our own
+   * rows, and the browser's selection is dropped (`lineDrag` turns it off).
+   * Converting only at mouseup showed the native highlight for the whole drag.
+   */
+  let textFrom: number | null = null;
+  let lineDrag = $state(false);
   /** A drag happened, so the click that ends it is not a click. */
   let dragged = false;
 
@@ -861,6 +899,7 @@
   }
 
   function onCodeDown(e: MouseEvent) {
+    textPicked = false;
     const n = lineOf(e.target);
     if (!n) return;
 
@@ -872,7 +911,14 @@
     }
 
     // A drag in the gutter sweeps a range and never selects text.
-    if (!(e.target as HTMLElement).closest(".ln")) return;
+    if (!(e.target as HTMLElement).closest(".ln")) {
+      // On the code: text until the drag leaves this line (see `textFrom`).
+      if (e.button === 0) {
+        textFrom = n;
+        painted = ""; // a fresh drag re-paints even a range that is already up
+      }
+      return;
+    }
     e.preventDefault();
     dragFrom = n;
     painted = ""; // a fresh drag re-paints even the range that is already up
@@ -890,6 +936,16 @@
    * highlighted for the copy, and the file dims around the lines it spans.
    */
   function onCodeDrag(e: MouseEvent) {
+    if (textFrom !== null && e.buttons & 1) {
+      const n = lineOf(e.target);
+      if (n && (lineDrag || n !== textFrom)) {
+        lineDrag = true;
+        window.getSelection()?.removeAllRanges();
+        textPicked = true;
+        selectLines(textFrom, n);
+      }
+      return;
+    }
     if (dragFrom === null) return;
     const n = lineOf(e.target);
     if (!n) return;
@@ -929,7 +985,28 @@
 
     const x = parseInt(first.dataset.line ?? "0", 10);
     const y = parseInt(last.dataset.line ?? "0", 10);
-    if (x > 0 && y > 0) selectLines(x, y);
+    // Within one line it stays a text selection — a word to copy, not a range.
+    if (!(x > 0 && y > 0) || x === y) return;
+    selectLines(x, y);
+    // Across lines it BECOMES the range, and only the range is drawn: the
+    // browser's highlight on the glyphs over ours on the rows read as two
+    // selections. ⌘C still copies — `copyLines` takes the range's source.
+    window.getSelection()?.removeAllRanges();
+    textPicked = true;
+  }
+
+  /** ⌘C with a range selected and no text selection: copy those lines' source. */
+  function copyLines(e: KeyboardEvent): boolean {
+    if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "c") return false;
+    const el = e.target as HTMLElement | null;
+    if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) return false;
+    if (window.getSelection()?.toString()) return false;
+    const r = focus.active && focus.sig.startsWith("line") ? focus.ranges[0] : null;
+    if (!r) return false;
+    e.preventDefault();
+    void writeText(lines.slice(r.start - 1, r.end).join("\n"));
+    flash(r.start === r.end ? `line ${r.start} copied ✓` : `lines ${r.start}–${r.end} copied ✓`);
+    return true;
   }
 
   function onCodeKey(e: KeyboardEvent) {
@@ -950,10 +1027,16 @@
 </script>
 
 <svelte:window
-  onkeydown={onVimKey}
+  onkeydown={(e) => {
+    if (copyLines(e)) return;
+    onVimKey(e);
+  }}
   onmouseup={() => {
     dragFrom = null;
-    linesFromText();
+    textFrom = null;
+    // A drag already drawn as lines has nothing left to convert.
+    if (lineDrag) lineDrag = false;
+    else linesFromText();
   }}
 />
 
@@ -993,7 +1076,7 @@
       onmousedown={onCodeDown}
       onmousemove={onCodeDrag}
     >
-      <div class="code" class:focusing={dimming} class:guided style:font-size="{font.value}px">
+      <div class="code" class:focusing={dimming} class:guided class:linedrag={lineDrag} style:font-size="{font.value}px">
         {#each highlighted as html, i}
           {@const n = i + 1}
           <div
@@ -1034,6 +1117,10 @@
     </div>
 
     {#if focus.anything}
+      <!-- The pill and, in a diagram gloom, what to do with the selection. The
+           bar carries the position and the arrival; they are siblings, because a
+           button cannot hold a button. -->
+      <div class="focusbar">
       <button class="focushint" onclick={() => focus.clear()}>
         {#if focus.active}
           <span>Reading <b>{focus.sig}</b></span>
@@ -1048,6 +1135,17 @@
         <kbd>esc</kbd>
         <span>to exit</span>
       </button>
+      {#if nodeCandidate && "outside" in nodeCandidate}
+        <button class="mknode" disabled title="A reference to lines lives inside a function, so it can follow the code">
+          {nodeCandidate.outside} — not a node
+        </button>
+      {:else if nodeCandidate}
+        {@const c = nodeCandidate}
+        <button class="mknode" onclick={() => onnode?.(c.ref)} title="Add {c.ref} to the diagram">
+          Create new node <span class="what">{c.label}</span>
+        </button>
+      {/if}
+      </div>
     {/if}
   </div>
 
@@ -1106,6 +1204,13 @@
 </div>
 
 <style>
+  /* A drag that left its line is a line range: the browser selects nothing
+     while it runs, so only our rows are drawn. */
+  .code.linedrag,
+  .code.linedrag :global(*) {
+    user-select: none;
+    -webkit-user-select: none;
+  }
   .pane {
     display: flex;
     flex-direction: column;
@@ -1759,7 +1864,7 @@
        "arrival" that reduced motion is actually asking about. They still appear —
        just without travelling to get there. */
     .copied,
-    .focushint {
+    .focusbar {
       animation: none;
     }
     /* The gutter is already at its numbers and the code at its lines; the wipe
@@ -1807,13 +1912,19 @@
   }
 
   /* ---- "esc to exit" pill ---- */
-  .focushint {
+  .focusbar {
     position: absolute;
     left: 50%;
     /* Anchored to the stage, so the search bar and footer can come and go
        without the pill ever landing on top of them. */
     bottom: 16px;
     transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    animation: hintIn var(--fast) var(--ease-out);
+  }
+  .focushint {
     display: flex;
     align-items: center;
     gap: 7px;
@@ -1827,7 +1938,6 @@
     color: var(--fg-dim);
     white-space: nowrap;
     cursor: pointer;
-    animation: hintIn var(--fast) var(--ease-out);
   }
   .focushint:hover {
     color: var(--fg);
@@ -1845,6 +1955,39 @@
     border-radius: 4px;
     padding: 1px 5px;
     color: var(--fg);
+  }
+  /* The selection's next step in a diagram gloom: filled, because it is the one
+     thing here that does something rather than describing what is selected. */
+  .mknode {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--accent);
+    background: var(--accent);
+    color: var(--bg);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    box-shadow: 0 4px 16px rgba(16, 24, 40, 0.12);
+  }
+  .mknode:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 85%, var(--fg));
+  }
+  .mknode .what {
+    font-family: var(--mono);
+    font-weight: 400;
+    opacity: 0.85;
+  }
+  .mknode:disabled {
+    background: var(--bg-raised);
+    color: var(--fg-faint);
+    border: 1px dashed var(--line);
+    font-weight: 400;
+    cursor: help;
   }
   @keyframes hintIn {
     from {

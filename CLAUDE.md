@@ -1257,12 +1257,24 @@ the feature looked dead. `range.intersectsNode(row)` does not care where the
 endpoints landed. A selection stopping at the very start of a row does not include
 it, which is what the highlight on screen already shows.
 
-That third one matters more than it sounds. Dragging over the code selects text —
-that has to keep working, you copy from this pane — but a drag crossing three lines
-is unmistakably *"these three lines"*, and making you repeat the gesture in the
+That third one matters more than it sounds. A drag crossing three lines is
+unmistakably *"these three lines"*, and making you repeat the gesture in the
 gutter to say so would be the tool arguing with you. The native selection is read
-at `mouseup` and mapped onto the same `focus` range everything else uses: the text
-stays highlighted for the copy, and the file dims around the lines it spans.
+**live, as the drag crosses into a second line** (`textFrom`, `lineDrag`): from
+then on the code is `user-select: none` and the range is drawn in our rows as the
+pointer moves, exactly as a gutter drag is. Converting only at `mouseup` showed the
+browser's highlight for the whole drag. A selection that did go native is still
+mapped at `mouseup` onto the same `focus` range everything else uses — and
+then **cleared**: the browser's highlight on the glyphs over ours on the rows read
+as two selections. `⌘C` with a range up and no text selected copies the range's
+source (`copyLines`), so copying survives. Within one line it stays a text
+selection, a word to copy rather than a range; `textPicked` stops the click that
+ends a converted drag from being taken as a click on a line.
+
+**One selection at a time.** `focus.select` clears the line cursor and
+`focus.setCursor` clears the function or range, so a new choice replaces the old
+one instead of the old one staying lit beside it. Arrow keys (`moveCursor`) still
+walk *inside* a selection — moving through it is not choosing something else.
 
 **`⇧` is handled at `mousedown` *and* on the click.** Mousedown is where it belongs:
 by the time the click arrives the browser has already extended its own text
@@ -1273,7 +1285,9 @@ to ignore, can arrive as a click and nothing else, so handling it in one place m
 the gesture work or not depending on where in a line you clicked. `extendTo` runs
 from both and the `painted` guard makes the repeat free.
 
-**The native text selection wears the same colour as a selected row.** Dragging over
+**The native text selection wears the same colour as a selected row.** (Now only
+for a selection within one line — a drag across lines is converted and cleared,
+above.) Dragging over
 the code produces both highlights — the browser's on the glyphs, ours on the rows it
 spans — and in two different colours that reads as two selections arguing. `.code
 ::selection` is `--accent` at 13% over the code surface, which is exactly what
@@ -1489,6 +1503,20 @@ the pane on text nobody wants to type and would reopen the cut `lgtm:*` blocks.
 | a note | your words, beside the picture; no handles, so nothing connects to it | nothing |
 | a line | drawn top to bottom from a node's ● to another node, with an optional label in plain words | selects the line, for its label or Delete — the code pane is left alone |
 
+**Two ways to connect, both kept.** Drag from ● and drop on the next node —
+anywhere on it, not only its dot: Svelte Flow accepts only a handle within
+`connectionRadius`, so `onConnectEnd` takes a drop on a node's body as that node.
+Or **click** ● (or *Connect ↓* in the toolbar), then click the node it leads to;
+a dashed line follows the pointer meanwhile, and esc or an empty click cancels.
+Not "click a node, then any node connects": a diagram is explored by clicking its
+nodes, and that would make reading it rewire it. A click on ● is told from a drag
+by distance (< 6px), and also caught in `onnodeclick` *before* the
+finish-the-connection branch, because Svelte Flow may report it either way.
+
+The top handle was `isConnectable={false}` with its pointer events off, meant as
+"lines only start at the foot" — which refused every connection, silently, since a
+line has to END on a connectable handle. It is `isConnectableStart={false}`.
+
 A first cut checked each line against the code's real calls, drew a true call
 solid and a claim dashed, and selected the call site on click. In use the
 difference needed explaining, so it went — the arc diagram's lesson again.
@@ -1496,15 +1524,42 @@ difference needed explaining, so it went — the arc diagram's lesson again.
 A node has five honest states: resolved; **gone** (struck through, amber dashed);
 **ambiguous** (names several modules — write the full name); **reading…** (its
 module is in the project and not loaded yet — "not read yet" is not "gone"); and
-**not in this project**. Every node starts plain; colour is a **mark** you choose
+**not in this project**.
+
+**What a node points at is its shape, never its colour**, because colour is the
+mark (below). A **module** wears a folder tab — a container, not a step; a
+**function** is the plain box with `ƒ`; **lines** carry their code: an `L34–38`
+badge in file numbering and the first three lines read from disk now, with
+`+N more` — "lines 5–9" alone says nothing, and the excerpt is live like the
+rest. Each has a small icon in its header row too, for when the shape is too
+small to read.
+
+Every node starts plain; colour is a **mark** you choose
 from four swatches in the selected node's toolbar (`--read`, `--pub`, `--mark`,
 `--syn-at` — never the accent, which means selected, or amber, which means gone).
 
 **Building is reading.** Double-click the pane (or `+ Node`) for the picker — the
 project's modules, and the functions of every file read so far; a highlighted
 module's file is read on the way past, so its functions arrive under it. Inserted
-as `/` inserts in prose: full module name, no arity. `+ Add charge` appears in
-the canvas toolbar while a function is selected in the code. Dropping a line on
+as `/` inserts in prose: full module name, no arity. A full reference typed out —
+`IC.Pipeline.handle_message/3:5` — is offered first, *as written*, and resolves
+live like any other.
+
+**Create new node** is the main way in, and it lives in the **code pane**, beside
+the selection's pill, only while a diagram gloom is open (`CodePane`'s `onnode`).
+Select lines — click one, ⇧-click another, or drag the line numbers — or a
+function, and the button names what it will add. `selectionRef` decides: a line
+range first, else the review cursor's line, written inside its function by
+`linesRef` (`handle_message/3:5-9`: counted from the `def`, the narrowest
+function, its arity — probed to resolve back to exactly the lines picked); else
+the selected function, every arity. Lines outside every function cannot be a
+reference: the button turns dashed and says so rather than inventing an anchor
+that would drift. Clicking it brings the pane to the Gloom side (the canvas only
+exists there), then `DiagramCanvas.addRef` places the node below the selected one
+or mid-canvas. Adding never toggles the code selection off — `openRef(ref,
+false)` selects, because `set` would clear the very selection you just made. It
+was a `+ Add` in the canvas toolbar first; the button belongs where the
+selection is. Dropping a line on
 empty space opens the picker there and joins the new node to it — the one case a
 node arrives connected, because you drew that line. Anything added otherwise
 arrives on its own.

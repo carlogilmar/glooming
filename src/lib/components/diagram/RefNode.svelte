@@ -45,6 +45,23 @@
     ref ? (ref.module ? ref.label : ref.label.slice(0, ref.label.length - parts.name.length - parts.arity.length - parts.lines.length - 1)) : (parts.module.split(".").pop() ?? parts.module),
   );
 
+  /**
+   * What the node points at, which decides its shape — never its colour,
+   * because colour is the mark you choose (and blue means selected, amber
+   * gone). A module wears a folder tab; a function is the plain box; lines
+   * carry the code itself, live, since "lines 5–9" alone says nothing.
+   */
+  const kind = $derived<"module" | "fn" | "lines">(
+    !parts.name ? "module" : parts.lines ? "lines" : "fn",
+  );
+  const excerpt = $derived(
+    kind === "lines" && ref ? ctx.excerpt(ref.path, ref.start, ref.end) : { lines: [], more: 0 },
+  );
+  /** File lines, as the code pane numbers them: `L34–38`. */
+  const span = $derived(
+    ref ? (ref.start === ref.end ? `L${ref.start}` : `L${ref.start}–${ref.end}`) : parts.lines.slice(1),
+  );
+
   let editing = $state(false);
   let draft = $state("");
   // Removed mid-edit (undo, a delete elsewhere): the canvas holds undo
@@ -72,10 +89,12 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  class="node {status}"
+  class="node {status} k-{kind}"
   class:sel={selected}
   class:toned={!!d.tone}
   class:current={ctx.isCurrent(d.ref)}
+  class:linksrc={ctx.linking === id}
+  class:linkable={!!ctx.linking && ctx.linking !== id}
   style:--tone={d.tone ? `var(--${d.tone === "at" ? "syn-at" : d.tone})` : null}
   ondblclick={startEdit}
 >
@@ -95,19 +114,47 @@
           ></button>
         {/each}
       </span>
+      <button onclick={() => ctx.startLink(id)} title="Then click the node it leads to">Connect ↓</button>
       <button onclick={() => ctx.remove(id)}>Delete</button>
     </div>
   {/if}
 
-  <Handle type="target" position={Position.Top} isConnectable={false} class="h in" />
+  <!-- A line can END here, never start: lines are drawn top to bottom. It was
+       `isConnectable={false}`, which refused every connection, silently. -->
+  <Handle type="target" position={Position.Top} isConnectableStart={false} class="h in" />
 
-  {#if status === "module"}
-    <div class="kicker">module</div>
-    <div class="fn">{ref?.label}</div>
-  {:else}
-    <div class="mod">{modLabel}</div>
-    <div class="fn">
-      {parts.name}{#if parts.arity}<small>{parts.arity}</small>{/if}{#if parts.lines}<small>{parts.lines}</small>{/if}
+  <div class="head">
+    <span class="ico" title={kind === "module" ? "A module" : kind === "lines" ? "Lines in a function" : "A function"}>
+      {#if kind === "module"}
+        <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M1.5 3.5h3l1-1.5h5v8h-9z" /></svg>
+      {:else if kind === "lines"}
+        <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 3h8M2 6h6M2 9h7" /></svg>
+      {:else}
+        <span class="f" aria-hidden="true">ƒ</span>
+      {/if}
+    </span>
+    {#if kind === "module"}
+      <span class="kicker">module</span>
+    {:else}
+      <span class="mod">{modLabel}</span>
+    {/if}
+    {#if kind === "lines"}<span class="range">{span}</span>{/if}
+  </div>
+  <div class="fn">
+    {#if kind === "module"}
+      {ref?.label ?? parts.module}
+    {:else}
+      {parts.name}{#if parts.arity}<small>{parts.arity}</small>{/if}
+    {/if}
+  </div>
+  {#if excerpt.lines.length}
+    <!-- The lines themselves, read from disk now — a lines node is recognised
+         by its code, not by its numbers. -->
+    <div class="excerpt">
+      {#each excerpt.lines as l (l.n)}
+        <div class="xl"><i>{l.n}</i><span>{l.text || " "}</span></div>
+      {/each}
+      {#if excerpt.more}<div class="xmore">+{excerpt.more} more</div>{/if}
     </div>
   {/if}
 
@@ -139,7 +186,7 @@
     {:else if status === "outside"}
       not in this project
     {:else if ref}
-      {ref.filename}{ref.module ? "" : `:${ref.start}`}
+      {ref.filename}{ref.module ? "" : kind === "lines" ? "" : `:${ref.start}`}
     {/if}
   </div>
 
@@ -164,12 +211,107 @@
   .node:hover {
     border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
   }
+  .head {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+  .ico {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 13px;
+    height: 13px;
+    color: var(--fg-faint);
+  }
+  .ico svg {
+    width: 12px;
+    height: 12px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.3;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .ico .f {
+    font: italic 600 12px/1 var(--serif);
+  }
   .mod {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-family: var(--mono);
     font-size: 10px;
     color: var(--syn-mod);
   }
+  .range {
+    flex: none;
+    margin-left: auto;
+    font: 9.5px var(--mono);
+    color: var(--fg-dim);
+    background: var(--bg-inset);
+    border: 1px solid var(--line-soft);
+    border-radius: 4px;
+    padding: 0 4px;
+  }
+
+  /* A module wears a folder tab: the box is a container, not a step. The tab
+     takes the node's own border and fill, so a mark or a selection reaches it. */
+  .k-module::before {
+    content: "";
+    position: absolute;
+    left: 10px;
+    top: -6px;
+    width: 44px;
+    height: 6px;
+    border: inherit;
+    border-bottom: 0;
+    border-radius: 4px 4px 0 0;
+    background: inherit;
+  }
+
+  /* Lines carry their code — a little wider, so a line of Elixir has room. */
+  .k-lines {
+    width: 240px;
+  }
+  .excerpt {
+    margin-top: 5px;
+    padding: 3px 0;
+    background: var(--bg-inset);
+    border: 1px solid var(--line-soft);
+    border-radius: 4px;
+    font: 10px/1.5 var(--mono);
+    color: var(--fg-dim);
+    overflow: hidden;
+  }
+  .xl {
+    display: flex;
+    white-space: pre;
+  }
+  .xl i {
+    flex: none;
+    width: 26px;
+    padding-right: 6px;
+    text-align: right;
+    font-style: normal;
+    color: var(--fg-faint);
+  }
+  .xl span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .xmore {
+    padding-left: 32px;
+    font-size: 9.5px;
+    color: var(--fg-faint);
+  }
   .kicker {
+    flex: 1;
     font-size: 9px;
     font-weight: 600;
     letter-spacing: 0.1em;
@@ -321,7 +463,19 @@
     border: 1.5px solid var(--fg-faint);
   }
   .node :global(.h.in) {
-    pointer-events: none;
+    cursor: default;
+  }
+  /* Connecting by clicks: where the line comes from, and what it can land on. */
+  .linksrc {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+  }
+  .linkable {
+    cursor: crosshair;
+  }
+  .linkable:hover {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent);
   }
   .node :global(.h.out) {
     cursor: crosshair;

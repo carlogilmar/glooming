@@ -22,6 +22,15 @@ export interface NodeView {
 
 export interface DiagramContext {
   view(ref: string): NodeView;
+  /**
+   * The source of file lines `start`–`end`, as it is on disk now — what a lines
+   * node shows of itself. At most `max` lines; `more` counts the rest.
+   */
+  excerpt(path: string, start: number, end: number, max?: number): { lines: { n: number; text: string }[]; more: number };
+  /** A connection being made by clicks: the node it starts from. */
+  readonly linking: string | null;
+  /** Start one — the next node clicked is where the line goes. */
+  startLink(id: string): void;
   /** The node under the pointer — its lines flow. */
   readonly hovered: string | null;
   /** Is this node the function the code pane has selected? */

@@ -776,6 +776,21 @@
     referenced = new Set();
   }
 
+  /** The open diagram's canvas, for *Create new node* in the code pane. */
+  let canvasRef = $state<ReturnType<typeof DiagramCanvas> | null>(null);
+
+  /**
+   * *Create new node*: what is selected in the code goes on the canvas. The
+   * canvas is mounted only on the Gloom side, so the pane is brought there
+   * first — the node appearing is the confirmation, and it has to be visible.
+   */
+  async function nodeFromCode(ref: string) {
+    if (hubPage) hubPage = false;
+    docPane?.show("gloom");
+    await tick();
+    canvasRef?.addRef(ref);
+  }
+
   /** The canvas changed: keep it, and save it on the usual beat. */
   function onDiagram(json: string) {
     diagramJson = json;
@@ -1114,6 +1129,7 @@
   {#if doc && isDiagram}
     {#key doc.id}
       <DiagramCanvas
+        bind:this={canvasRef}
         diagram={doc.diagram}
         {files}
         {known}
@@ -1457,6 +1473,7 @@
                   onback={goBack}
                   onforward={goForward}
                   keysEnabled={!showFiles && !showPalette && !showHelp && !askingName}
+                  onnode={isDiagram ? nodeFromCode : undefined}
                 />
               {/key}
             {:else}

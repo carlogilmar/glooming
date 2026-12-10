@@ -176,6 +176,56 @@ export interface PickEntry {
    *  functions can be offered under it. */
   path?: string;
   priv?: boolean;
+  /** Typed in full rather than picked from the list — used as written. */
+  typed?: boolean;
+}
+
+interface FnSpan {
+  name: string;
+  arity: number;
+  line: number;
+  endLine: number;
+  clauseRanges?: { start: number; end: number }[] | null;
+}
+
+/**
+ * File lines `start`–`end` as a reference, or why they cannot be one.
+ *
+ * Lines are written inside a function, counted from its first `def` line —
+ * `IC.Pipeline.handle_message/3:5-8` — the same form a reference in prose uses,
+ * because it is the form that follows the code: an edit anywhere else in the
+ * file cannot move it, and when the function shrinks under it the node strikes
+ * through rather than quietly pointing at whatever came next. So the range has
+ * to sit inside one function (any clause of it); lines outside every function —
+ * a `use`, an attribute, the gap between two defs — cannot be a reference, and
+ * the answer says so rather than inventing an anchor that would drift.
+ *
+ * The narrowest function containing the range wins, and its arity is written
+ * out: a line belongs to one arity, and counting from the first line of
+ * *every* arity would shift the moment another arity was added above it.
+ */
+export function linesRef(
+  module: { name: string; functions: FnSpan[] },
+  start: number,
+  end: number,
+): { ref: string; label: string } | { outside: true } {
+  const lo = Math.min(start, end);
+  const hi = Math.max(start, end);
+  let best: { f: FnSpan; first: number; last: number } | null = null;
+  for (const f of module.functions) {
+    const clauses = f.clauseRanges?.length ? f.clauseRanges : [{ start: f.line, end: f.endLine }];
+    // Counted from the `def` line, exactly as `refResolver`'s `linesIn` reads it back.
+    const first = f.line;
+    const last = Math.max(f.endLine, ...clauses.map((c) => c.end));
+    if (lo < first || hi > last) continue;
+    if (!best || last - first < best.last - best.first) best = { f, first, last };
+  }
+  if (!best) return { outside: true };
+  const a = lo - best.first + 1;
+  const b = hi - best.first + 1;
+  const lines = a === b ? `:${a}` : `:${a}-${b}`;
+  const sig = `${best.f.name}/${best.f.arity}`;
+  return { ref: `${module.name}.${sig}${lines}`, label: `${sig}${lines}` };
 }
 
 /** A fresh id that is not already on the canvas. */
@@ -185,4 +235,34 @@ export function freshId(d: Diagram, prefix = "n"): string {
     const id = `${prefix}${i}`;
     if (!taken.has(id)) return id;
   }
+}
+
+/**
+ * What is selected in the code, as a node — or why it cannot be one, or null
+ * when nothing is selected. Read by the code pane's *Create new node*.
+ *
+ * Lines first: a range dragged in the gutter or ⇧-clicked (`focus.sig` starts
+ * `line`), else the review cursor's line. They become a reference inside their
+ * function. Otherwise a selected function, written as `/` writes it — every
+ * arity. Any module in the file may hold the lines, so each is asked.
+ */
+export function selectionRef(
+  modules: { name: string; functions: (FnSpan & { name: string })[] }[],
+  sel: { sig: string; ranges: { start: number; end: number }[]; cursor: number | null },
+): { ref: string; label: string } | { outside: string } | null {
+  if (!modules.length) return null;
+  const hand = sel.ranges.length && sel.sig.startsWith("line") ? sel.ranges[0] : null;
+  const span = hand ?? (sel.cursor !== null ? { start: sel.cursor, end: sel.cursor } : null);
+  if (span) {
+    for (const m of modules) {
+      const r = linesRef(m, span.start, span.end);
+      if (!("outside" in r)) return r;
+    }
+    const n = span.start === span.end ? `Line ${span.start} is` : `Lines ${span.start}–${span.end} are`;
+    return { outside: `${n} outside any function` };
+  }
+  if (!sel.ranges.length || !sel.sig.includes("/")) return null;
+  const name = sel.sig.split("/")[0];
+  const m = modules.find((x) => x.functions.some((f) => f.name === name));
+  return m ? { ref: `${m.name}.${name}`, label: name } : null;
 }

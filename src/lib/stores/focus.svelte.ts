@@ -186,6 +186,9 @@ class FocusStore {
     spec: Span | null = null,
     doc: Span | null = null,
   ) {
+    // One selection at a time: a function or a range replaces the line cursor,
+    // or the old cursor stayed lit beside the new selection as a second one.
+    this.cursorLine = null;
     this.sig = sig;
     this.ranges = ranges;
     this.related = related;
@@ -195,7 +198,12 @@ class FocusStore {
 
   /** Click a line to review it; click the same line again to drop the cursor. */
   setCursor(n: number) {
-    this.cursorLine = this.cursorLine === n ? null : n;
+    const next = this.cursorLine === n ? null : n;
+    // …and the cursor replaces a function or range selection, for the same
+    // reason. Arrow keys (`moveCursor`) still walk inside a selection: that is
+    // moving through it, not choosing something else.
+    if (next !== null) this.clearFunction();
+    this.cursorLine = next;
   }
 
   /**

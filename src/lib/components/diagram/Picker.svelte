@@ -8,6 +8,7 @@
   // prose — the full module name, no arity — so a node means every arity until
   // you narrow it.
   import type { PickEntry as Entry } from "$lib/diagram";
+  import { looksLikeRef } from "$lib/refs";
 
   let {
     x,
@@ -47,6 +48,15 @@
       list = [...sub, ...fz];
     }
     list = list.slice(0, 8);
+    // A full reference typed out — `IC.Pipeline.handle_message/3:5` — is used as
+    // written, first, when the list does not already hold exactly it. The node
+    // resolves it live like any other, so a typo shows as struck through rather
+    // than being silently corrected.
+    const typed = query.trim();
+    if (typed.includes(".") && looksLikeRef(typed) && !list.some((e) => e.value === typed)) {
+      const kind = /^[A-Z][A-Za-z0-9_]*(?:\.[A-Z][A-Za-z0-9_]*)*$/.test(typed) ? "mod" : "fn";
+      list = [{ kind, value: typed, typed: true }, ...list.slice(0, 7)];
+    }
     // A note is offered only where it can go: not at the end of a connection.
     if (query.trim() && !from) list = [...list, { kind: "note", value: query.trim() }];
     return list;
@@ -115,6 +125,8 @@
         <span class="ty">{e.kind === "mod" ? "mod" : e.kind === "note" ? "note" : e.priv ? "defp" : "def"}</span>
         {#if e.kind === "note"}
           <span>“{e.value}”</span>
+        {:else if e.typed}
+          <span>{e.value} <span class="dim">— as written</span></span>
         {:else}
           <span><span class="dim">{s.head}</span>{s.tail}</span>
         {/if}

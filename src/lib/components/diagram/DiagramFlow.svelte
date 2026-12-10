@@ -30,7 +30,7 @@
   import Picker from "./Picker.svelte";
   import { focus } from "$lib/stores/focus.svelte";
   import { refResolver } from "$lib/refs";
-  import { byPath, matchModules, moduleOf } from "$lib/fileset";
+  import { matchModules } from "$lib/fileset";
   import { provideDiagram } from "$lib/diagramContext";
   import {
     freshId,
@@ -173,6 +173,10 @@
   }
 
   function onKey(e: KeyboardEvent) {
+    if (e.key === "Escape" && linking) {
+      stopLink();
+      return;
+    }
     if (!(e.metaKey || e.ctrlKey)) return;
     const t = e.target as HTMLElement | null;
     if (t?.closest("input, textarea, [contenteditable]")) return;
@@ -191,6 +195,45 @@
 
   const resolver = $derived(refResolver(files, known, labels));
   let hovered = $state<string | null>(null);
+
+  // ---- connecting by clicks --------------------------------------------------
+  //
+  // Dragging from ● to a node is Svelte Flow's gesture and stays. Beside it:
+  // click ● (or Connect in a node's toolbar), then click the node the line leads
+  // to. Not "every click after a selected node connects": a diagram is explored
+  // by clicking its nodes, and that would turn reading it into rewiring it.
+
+  /** The node a click-connection starts from. */
+  let linking = $state<string | null>(null);
+  /** Where the pointer is, in the canvas box — the loose end of the line. */
+  let pointer = $state<{ x: number; y: number } | null>(null);
+
+  function startLink(id: string) {
+    linking = id;
+    picking = null;
+  }
+  function stopLink() {
+    linking = null;
+    pointer = null;
+  }
+
+  /** A line from a's foot to b's head, if it is one the canvas allows. */
+  function connect(source: string, target: string) {
+    if (!validConnection({ source, target } as Connection)) return;
+    edges = [...edges, { id: freshId(current_(), "e"), source, target, type: "gloom", markerEnd: MARKER }];
+  }
+
+  /** The source node's foot, in the canvas box — where the loose line starts. */
+  const linkFrom = $derived.by(() => {
+    if (!linking || !wrap) return null;
+    const n = nodes.find((x) => x.id === linking);
+    if (!n) return null;
+    const w = n.measured?.width ?? 200;
+    const ht = n.measured?.height ?? 60;
+    const p = flow.flowToScreenPosition({ x: n.position.x + w / 2, y: n.position.y + ht });
+    const r = wrap.getBoundingClientRect();
+    return { x: p.x - r.left, y: p.y - r.top };
+  });
 
   function view(ref: string) {
     const resolution = resolver.resolve(ref);
@@ -211,9 +254,22 @@
 
   provideDiagram({
     view,
+    excerpt(path, start, end, max = 3) {
+      const src = files.find((f) => f.path === path)?.source;
+      if (!src) return { lines: [], more: 0 };
+      const all = src.split("\n").slice(start - 1, end);
+      return {
+        lines: all.slice(0, max).map((text, i) => ({ n: start + i, text })),
+        more: Math.max(0, all.length - max),
+      };
+    },
     get hovered() {
       return hovered;
     },
+    get linking() {
+      return linking;
+    },
+    startLink,
     isCurrent(ref) {
       const r = resolved(ref);
       return !!r && !r.module && r.path === current && focus.sig === r.sig;
@@ -244,14 +300,16 @@
    * the front, and the spans the resolver computed are the selection. A module
    * opens and selects nothing. Crossing a file is a move, never a toggle.
    */
-  async function openRef(ref: string) {
+  async function openRef(ref: string, toggle = true) {
     const r = resolved(ref);
     if (!r) return;
     const crossed = r.path !== current;
     if (crossed) await onshowfile?.(r.path);
     focus.path = r.path;
     const spans = r.module ? [] : r.ranges;
-    if (crossed) focus.select(r.sig, spans);
+    // A node just added from the code points at what is already selected;
+    // `set` would toggle that selection off. Arriving is never a toggle.
+    if (crossed || !toggle) focus.select(r.sig, spans);
     else focus.set(r.sig, spans);
   }
 
@@ -312,7 +370,7 @@
       const eid = freshId({ ...d, nodes: [...d.nodes, { id, kind, x: 0, y: 0 }] }, "e");
       edges = [...edges, { id: eid, source: from, target: id, type: "gloom", markerEnd: MARKER }];
     }
-    if (kind === "ref") void openRef(value);
+    if (kind === "ref") void openRef(value, false);
   }
 
   function pick(e: PickEntry) {
@@ -347,15 +405,14 @@
     needing = setTimeout(() => onneed?.(path), 150);
   }
 
-  /** The function selected in the code, offered as a node — building by reading. */
-  const fromCode = $derived.by(() => {
-    if (!focus.active || !focus.sig.includes("/")) return null;
-    const mod = moduleOf(byPath(files, current));
-    if (!mod) return null;
-    const name = focus.sig.split("/")[0];
-    if (!mod.functions.some((f) => f.name === name)) return null;
-    return { ref: `${mod.name}.${name}`, label: name };
-  });
+  /**
+   * Put a reference on the canvas from outside it — the code pane's *Create new
+   * node*. Below the selected node if there is one, else mid-canvas; selected,
+   * and its code shown without toggling the selection you just made away.
+   */
+  export function addRef(ref: string) {
+    add("ref", ref, below() ?? middle());
+  }
 
   function fromLabel(id: string | null): string | null {
     if (!id) return null;
@@ -375,11 +432,39 @@
     openPicker(e.clientX, e.clientY, null);
   }
 
+  /** Where a drag from ● began, to tell a click on ● from a drag. */
+  let dragFrom: { x: number; y: number } | null = null;
+
+  function onConnectStart(event: MouseEvent | TouchEvent) {
+    const pt = "touches" in event ? event.touches[0] : event;
+    dragFrom = pt ? { x: pt.clientX, y: pt.clientY } : null;
+  }
+
   function onConnectEnd(event: MouseEvent | TouchEvent, state: { isValid: boolean | null; fromNode: { id: string } | null; toNode: unknown }) {
-    // Dropped on nothing: add the next node right there, joined to the line you drew.
-    if (state.isValid || state.toNode || !state.fromNode) return;
+    if (state.isValid || !state.fromNode) return;
     const pt = "changedTouches" in event ? event.changedTouches[0] : event;
-    openPicker(pt.clientX, pt.clientY, state.fromNode.id);
+    const from = state.fromNode.id;
+
+    // A click on ●, not a drag: start connecting by clicks.
+    if (dragFrom && Math.hypot(pt.clientX - dragFrom.x, pt.clientY - dragFrom.y) < 6) {
+      startLink(from);
+      return;
+    }
+
+    // Dropped on a node but not on its dot: that is still "connect to this".
+    // Svelte Flow only accepts a handle (within `connectionRadius`), and a whole
+    // node is the target anyone actually aims at.
+    const over = document
+      .elementFromPoint(pt.clientX, pt.clientY)
+      ?.closest<HTMLElement>(".svelte-flow__node")
+      ?.getAttribute("data-id");
+    if (over) {
+      connect(from, over);
+      return;
+    }
+
+    // Dropped on nothing: add the next node right there, joined to the line you drew.
+    if (!state.toNode) openPicker(pt.clientX, pt.clientY, from);
   }
 
   function validConnection(c: Connection | Edge) {
@@ -393,7 +478,17 @@
 <svelte:window onkeydown={onKey} />
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="canvas" bind:this={wrap} ondblclick={onDblClick}>
+<div
+  class="canvas"
+  class:linking={!!linking}
+  bind:this={wrap}
+  ondblclick={onDblClick}
+  onpointermove={(e) => {
+    if (!linking || !wrap) return;
+    const r = wrap.getBoundingClientRect();
+    pointer = { x: e.clientX - r.left, y: e.clientY - r.top };
+  }}
+>
   <SvelteFlow
     bind:nodes
     bind:edges
@@ -411,9 +506,30 @@
     defaultEdgeOptions={{ type: "gloom", markerEnd: MARKER }}
     isValidConnection={validConnection}
     onbeforeconnect={(c) => ({ ...c, id: freshId(current_(), "e"), type: "gloom", markerEnd: MARKER })}
+    onconnectstart={onConnectStart}
     onconnectend={onConnectEnd}
-    onnodeclick={({ node }) => {
+    clickConnect={false}
+    connectionDragThreshold={3}
+    onnodeclick={({ node, event }) => {
       picking = null;
+      // A click on ●. Svelte Flow may report it as a connection that never
+      // passed its drag threshold, or only as this click — so both start the
+      // same thing, and this check comes first, or a click reported both ways
+      // would start a connection and then cancel it on its own node.
+      if ((event.target as Element | null)?.closest?.(".h.out")) {
+        startLink(node.id);
+        return;
+      }
+      if (linking) {
+        // The second click of a click-connection: the line goes here. A note
+        // is not a step, so clicking one leaves the line waiting.
+        if (node.id === linking) stopLink();
+        else if (node.type === "ref") {
+          connect(linking, node.id);
+          stopLink();
+        }
+        return;
+      }
       if (node.type === "ref") void openRef((node.data as { ref: string }).ref);
     }}
     onnodepointerenter={({ node }) => {
@@ -431,6 +547,10 @@
     }}
     onpaneclick={() => {
       picking = null;
+      if (linking) {
+        stopLink();
+        return;
+      }
       focus.clearFunction();
     }}
     proOptions={{ hideAttribution: true }}
@@ -444,18 +564,26 @@
           if (r) openPicker(r.left + r.width / 2 - 160, r.top + 70, null);
         }}>+ Node</button>
         <button onclick={() => add("note", "", middle())}>+ Note</button>
-        {#if fromCode}
-          <!-- The function selected in the code, one click from the canvas. -->
-          <button class="fromcode" onclick={() => add("ref", fromCode.ref, below() ?? middle())}>
-            + Add {fromCode.label}
-          </button>
-        {/if}
       </div>
     </Panel>
     <Panel position="bottom-left">
-      <span class="foot">double-click to add · drag ● down to connect · double-click a line to label it · ⌘Z undo</span>
+      <span class="foot">double-click to add · select code, then Create new node · drag ● down to connect · ⌘Z undo</span>
     </Panel>
   </SvelteFlow>
+
+  {#if linking && linkFrom}
+    <!-- The loose end of a click-connection, following the pointer. -->
+    <svg class="rubber" aria-hidden="true">
+      {#if pointer}
+        <path
+          d="M{linkFrom.x},{linkFrom.y} C{linkFrom.x},{linkFrom.y + 60} {pointer.x},{pointer.y - 60} {pointer.x},{pointer.y}"
+        />
+      {/if}
+    </svg>
+    <div class="linkbar">
+      Click the node this leads to · <kbd>esc</kbd> cancels
+    </div>
+  {/if}
 
   {#if !nodes.length}
     <div class="empty">
@@ -524,6 +652,43 @@
     display: flex;
     gap: 6px;
   }
+  .rubber {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 4;
+  }
+  .rubber path {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 1.6;
+    stroke-dasharray: 4 3;
+  }
+  .linkbar {
+    position: absolute;
+    top: 10px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 5;
+    font: 11px var(--sans);
+    color: var(--fg-dim);
+    background: var(--bg-raised);
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+    border-radius: 999px;
+    padding: 3px 12px;
+    pointer-events: none;
+  }
+  .linkbar kbd {
+    font: 10px var(--mono);
+    border: 1px solid var(--line);
+    border-radius: 3px;
+    padding: 0 4px;
+  }
+  .linking :global(.svelte-flow__pane) {
+    cursor: crosshair;
+  }
   .tools button {
     font: 11px var(--sans);
     background: var(--bg-raised);
@@ -536,11 +701,6 @@
   .tools button:hover {
     color: var(--fg);
     border-color: var(--fg-faint);
-  }
-  .tools .fromcode {
-    color: var(--accent);
-    border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
-    background: color-mix(in srgb, var(--accent) 7%, var(--bg-raised));
   }
   .foot {
     font-size: 10.5px;
