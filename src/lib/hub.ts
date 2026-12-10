@@ -13,6 +13,7 @@
 import type MarkdownIt from "markdown-it";
 import type { Doc, IndexedModule, ReadingFile, Topic } from "$lib/ipc";
 import { namedPaths } from "$lib/fileset";
+import { proseOf } from "$lib/diagram";
 import { parseTags } from "$lib/tags";
 
 export interface GloomFacts {
@@ -38,7 +39,9 @@ const unescape = (s: string) =>
   s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
 
 /**
- * What the Hub says about one gloom. `md` must be the note's own renderer over
+ * What the Hub says about one gloom — called with `proseOf(g)`, so a diagram is
+ * judged by the same renderer and resolver as a note: a struck-through node is
+ * a broken reference here exactly as a struck-through chip is. `md` must be the note's own renderer over
  * the same `files` (see `createMarkdownIt`), built once per change of files and
  * shared across every gloom.
  */
@@ -82,7 +85,7 @@ export function factsOf(
 /** Every file any of these glooms names that is not loaded yet. */
 export function pathsToCheck(glooms: Doc[], index: IndexedModule[], files: ReadingFile[]): string[] {
   const want = new Set<string>();
-  for (const g of glooms) for (const p of namedPaths(g.markdown, index, files)) want.add(p);
+  for (const g of glooms) for (const p of namedPaths(proseOf(g), index, files)) want.add(p);
   return [...want];
 }
 
@@ -98,7 +101,7 @@ export function matches(g: Doc, query: string, tag: string | null): boolean {
   return (
     (g.title || "unnamed gloom").toLowerCase().includes(q) ||
     (g.label ?? "").toLowerCase().includes(q) ||
-    g.markdown.toLowerCase().includes(q)
+    proseOf(g).toLowerCase().includes(q)
   );
 }
 

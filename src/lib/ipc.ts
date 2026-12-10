@@ -211,7 +211,13 @@ export interface Doc {
   topicId: number | null;
   /** Its place within that topic. */
   position: number;
+  /** Prose walked with ▷ Gloom, or a canvas you explore. */
+  kind: GloomKind;
+  /** The canvas as JSON (see `diagram.ts`); null for a text gloom. */
+  diagram: string | null;
 }
+
+export type GloomKind = "text" | "diagram";
 
 /** A section of the Hub: a name and a place in the reading order. */
 export interface Topic {
@@ -283,16 +289,21 @@ export const blameFile = (path: string) =>
 
 // ---- docs ----------------------------------------------------------------
 
-/** Start an unnamed gloom in a project. */
-export const createDoc = (projectId: number, title: string) =>
-  invoke<Doc>("create_doc", { projectId, title });
+/** Start a gloom in a project, named and typed. */
+export const createDoc = (projectId: number, title: string, kind: GloomKind = "text") =>
+  invoke<Doc>("create_doc", { projectId, title, kind });
 
 export const saveDoc = (args: {
   id: number;
   markdown?: string;
+  diagram?: string;
   title?: string;
   label?: string;
 }) => invoke<Doc>("save_doc", args);
+
+/** Change a gloom's type — refused by the backend once it has content. */
+export const setDocKind = (id: number, kind: GloomKind) =>
+  invoke<Doc>("set_doc_kind", { id, kind });
 
 export const loadDoc = (id: number) => invoke<Doc>("load_doc", { id });
 

@@ -36,6 +36,18 @@ for root, _, files in os.walk("src"):
             used = re.search(rf"<{re.escape(comp)}\b", text) or re.search(
                 rf"this=\{{\s*{re.escape(comp)}\s*\}}", text
             )
+            # Svelte Flow renders node and edge components from a type map —
+            # `const nodeTypes = { ref: RefNode }` passed as `{nodeTypes}`. The
+            # component counts as rendered only if the map is in it AND the map
+            # reaches the markup: a registered type nobody passes is the same
+            # unreachable feature this audit exists to catch.
+            if not used:
+                for mp in re.finditer(r"const\s+(\w+Types)\s*=\s*\{([^}]*)\}", text):
+                    name, body = mp.group(1), mp.group(2)
+                    passed = re.search(rf"\{{{name}\}}|\b{name}=\{{\s*{name}\s*\}}", text)
+                    if passed and re.search(rf"\b{re.escape(comp)}\b", body):
+                        used = True
+                        break
             if not used:
                 line = text[: m.start()].count("\n") + 1
                 findings.append((path, line, comp))

@@ -13,6 +13,7 @@
   import NewGloomModal from "$lib/components/NewGloomModal.svelte";
   import FilePalette from "$lib/components/FilePalette.svelte";
   import ExploreSections from "$lib/components/ExploreSections.svelte";
+  import DiagramCanvas from "$lib/components/diagram/DiagramCanvas.svelte";
   import Sky from "$lib/components/Sky.svelte";
   import FileIcon, { iconFor } from "$lib/components/FileIcon.svelte";
   import { byPath, knownModules, moduleLabels, namedPaths } from "$lib/fileset";
@@ -23,6 +24,7 @@
   import * as ipc from "$lib/ipc";
   import type { Doc, Hub as HubData, IndexedModule, Range, ReadingFile } from "$lib/ipc";
   import { pathsToCheck } from "$lib/hub";
+  import { proseOf } from "$lib/diagram";
 
   /**
    * The project is what you explore; a gloom is an optional note inside it.
@@ -63,6 +65,15 @@
    */
   let opened = $state(0);
   let markdown = $state("");
+  /**
+   * A diagram gloom's canvas, as the canvas last reported it. The canvas owns
+   * the live state (Svelte Flow's nodes and edges); this is what gets saved, and
+   * what the file loader and the tree read to know which modules it names.
+   */
+  let diagramJson = $state<string | null>(null);
+  const isDiagram = $derived(doc?.kind === "diagram");
+  /** What the open gloom is about, as text — its prose, or its nodes written out. */
+  const prose = $derived(doc ? proseOf({ kind: doc.kind, markdown, diagram: diagramJson }) : "");
   let basis = $state(52);
   let saving = $state(false);
   let dirty = $state(false);
@@ -449,12 +460,19 @@
    * leaves its references plain, which the next edit will say again.
    */
   let naming: ReturnType<typeof setTimeout> | null = null;
+  // A diagram's dots in the tree: every file its nodes name. The note reports
+  // its own through `onrefs`; a diagram has no rendered prose to report from.
+  $effect(() => {
+    if (!isDiagram) return;
+    referenced = new Set(namedPaths(prose, index, []));
+  });
+
   async function loadNamed() {
-    const want = namedPaths(markdown, index, files);
+    const want = namedPaths(prose, index, files);
     await Promise.all(want.map((p) => loadFile(p).catch(() => null)));
   }
   $effect(() => {
-    markdown;
+    prose;
     index;
     if (!doc) return;
     if (naming) clearTimeout(naming);
@@ -686,11 +704,11 @@
   }
 
   /** Create it, named. The backend refuses an empty name as well. */
-  async function createGloom(title: string) {
+  async function createGloom(title: string, kind: ipc.GloomKind = "text") {
     if (!project) return;
     try {
       await closeGloom();
-      const d = await ipc.createDoc(project.id, title);
+      const d = await ipc.createDoc(project.id, title, kind);
       askingName = false;
       hubPage = false;
       adoptDoc(d);
@@ -703,6 +721,7 @@
   function adoptDoc(d: Doc) {
     doc = d;
     markdown = d.markdown;
+    diagramJson = d.diagram;
     dirty = false;
     opened += 1;
   }
@@ -718,7 +737,7 @@
       await closeGloom();
       const d = await ipc.loadDoc(id);
       adoptDoc(d);
-      const first = namedPaths(d.markdown, index, [])[0];
+      const first = namedPaths(proseOf(d), index, [])[0];
       await loadNamed();
       if (first) await openPath(first);
     } catch (e) {
@@ -733,6 +752,7 @@
     if (readingNow) docPane?.toggleRead();
     doc = null;
     markdown = "";
+    diagramJson = null;
     dirty = false;
     renaming = null;
     referenced = new Set();
@@ -751,9 +771,49 @@
     if (timer) clearTimeout(timer);
     doc = null;
     markdown = "";
+    diagramJson = null;
     dirty = false;
     referenced = new Set();
   }
+
+  /** The canvas changed: keep it, and save it on the usual beat. */
+  function onDiagram(json: string) {
+    diagramJson = json;
+    if (!doc || json === doc.diagram) return;
+    dirty = true;
+    scheduleSave();
+  }
+
+  /**
+   * "Rather draw it?" / "Rather write it?" — offered only while the gloom is
+   * still what it was created as. The backend refuses once there is content, so
+   * the rule does not depend on which button offered it.
+   */
+  async function swapKind() {
+    if (!doc) return;
+    if (timer) clearTimeout(timer);
+    try {
+      const d = await ipc.setDocKind(doc.id, doc.kind === "diagram" ? "text" : "diagram");
+      try {
+        localStorage.setItem("gloomKind", d.kind);
+      } catch {
+        /* the modal will preselect the old one; harmless */
+      }
+      adoptDoc(d);
+      void loadGlooms();
+    } catch (e) {
+      error = clean(e);
+    }
+  }
+
+  /**
+   * A text gloom still holding only its invitation: one paragraph of nothing but
+   * emphasis — the same structural test the arrival nudge uses, so it stops
+   * matching at the first word you write.
+   */
+  const untouchedText = $derived(
+    !!doc && doc.kind === "text" && (!markdown.trim() || /^_[^\n]*_$/.test(markdown.trim())),
+  );
 
   // ---- autosave -----------------------------------------------------------
 
@@ -768,7 +828,10 @@
     if (!doc || !dirty) return;
     saving = true;
     try {
-      doc = await ipc.saveDoc({ id: doc.id, markdown });
+      doc =
+        doc.kind === "diagram"
+          ? await ipc.saveDoc({ id: doc.id, diagram: diagramJson ?? undefined })
+          : await ipc.saveDoc({ id: doc.id, markdown });
       dirty = false;
     } catch (e) {
       error = clean(e);
@@ -1038,7 +1101,31 @@
           <button class="gtag add" onclick={() => (tagging = true)} title="Add a tag">+</button>
         {/if}
       </span>
+      {#if untouchedText}
+        <!-- While nothing is written, the other type is one click away; the
+             offer leaves with the first word. -->
+        <button class="swapkind" onclick={swapKind}>Rather draw it? Make this a diagram</button>
+      {/if}
     </div>
+  {/if}
+{/snippet}
+
+{#snippet gloomCanvas()}
+  {#if doc && isDiagram}
+    {#key doc.id}
+      <DiagramCanvas
+        diagram={doc.diagram}
+        {files}
+        {known}
+        {labels}
+        {index}
+        current={currentPath}
+        onchange={onDiagram}
+        onshowfile={(p) => openPath(p, true)}
+        onneed={(p) => void loadFile(p).catch(() => null)}
+        onswap={swapKind}
+      />
+    {/key}
   {/if}
 {/snippet}
 
@@ -1402,6 +1489,7 @@
             onside={(v) => (paneSide = v)}
             explore={exploreSections}
             titlebar={gloomTitle}
+            canvas={isDiagram ? gloomCanvas : undefined}
           />
         </div>
       </div>
@@ -1657,6 +1745,20 @@
 
   /* An unnamed gloom from before names were required: greyed, because the
      placeholder is not something you decided. */
+  .swapkind {
+    margin-left: auto;
+    font: 11.5px var(--sans);
+    color: var(--gloom-deep);
+    background: transparent;
+    border: 1px dashed color-mix(in srgb, var(--gloom-deep) 45%, transparent);
+    border-radius: 6px;
+    padding: 3px 10px;
+    cursor: pointer;
+  }
+  .swapkind:hover {
+    background: color-mix(in srgb, var(--gloom-deep) 8%, transparent);
+    border-style: solid;
+  }
   .gtitle.unnamed .gname {
     color: var(--fg-faint);
     font-style: italic;

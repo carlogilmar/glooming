@@ -3,7 +3,7 @@
 
 use crate::commands::files::normalize_path;
 use crate::commands::AppState;
-use crate::db::models::{Doc, DocSummary};
+use crate::db::models::{Doc, DocSummary, Kind};
 use crate::db::docs as docs_db;
 use crate::error::{AppError, AppResult};
 use std::path::Path;
@@ -19,18 +19,67 @@ Press `/` while editing to reference the module on screen, or type any full name
 `MyApp.Billing.charge/2`; once your prose names one, `▷ Gloom` will walk the code in \
 the order you wrote it._\n";
 
-/// Start a gloom in a project, with its name. A name is required: it is what the
-/// Hub lists, and "Unnamed gloom" in a table of contents is an entry that says
-/// nothing. It was optional once, on the argument that asking before you have
-/// read anything asks too early — in use, unnamed glooms piled up instead.
+/// What a new diagram starts as: a canvas with nothing on it. Its empty state
+/// is drawn by the frontend, so there is no invitation to store.
+pub const EMPTY_DIAGRAM: &str = r#"{"nodes":[],"edges":[]}"#;
+
+/// The content a new gloom of each kind starts with.
+fn empty_of(kind: Kind) -> (&'static str, Option<&'static str>) {
+    match kind {
+        Kind::Text => (INVITATION, None),
+        Kind::Diagram => ("", Some(EMPTY_DIAGRAM)),
+    }
+}
+
+fn parse_kind(kind: Option<&str>) -> AppResult<Kind> {
+    match kind {
+        None => Ok(Kind::Text),
+        Some(k) => Kind::parse(k).ok_or_else(|| AppError::BadInput(format!("no such gloom type: {k}"))),
+    }
+}
+
+/// Whether a gloom still holds only what it was created with — so changing its
+/// type would lose nothing. A text gloom is untouched while it is the
+/// invitation (or blank); a diagram, while it has no nodes. A canvas that cannot
+/// be read is NOT untouched: refusing is the safe answer to "may I throw this
+/// away?" when the honest answer is "I cannot tell".
+pub fn is_untouched(doc: &Doc) -> bool {
+    match Kind::parse(&doc.kind) {
+        Some(Kind::Text) => {
+            let md = doc.markdown.trim();
+            md.is_empty() || md == INVITATION.trim()
+        }
+        Some(Kind::Diagram) => match doc.diagram.as_deref() {
+            None => true,
+            Some(json) => serde_json::from_str::<serde_json::Value>(json)
+                .ok()
+                .and_then(|v| v.get("nodes").and_then(|n| n.as_array()).map(|n| n.is_empty()))
+                .unwrap_or(false),
+        },
+        None => false,
+    }
+}
+
+/// Start a gloom in a project, with its name and its type. A name is required:
+/// it is what the Hub lists, and "Unnamed gloom" in a table of contents is an
+/// entry that says nothing. It was optional once, on the argument that asking
+/// before you have read anything asks too early — in use, unnamed glooms piled
+/// up instead. The type defaults to text, which is every gloom from before types.
 #[tauri::command]
-pub async fn create_doc(state: State<'_, AppState>, project_id: i64, title: String) -> AppResult<Doc> {
+pub async fn create_doc(
+    state: State<'_, AppState>,
+    project_id: i64,
+    title: String,
+    kind: Option<String>,
+) -> AppResult<Doc> {
     let title = title.trim();
     if title.is_empty() {
         return Err(AppError::BadInput("a gloom needs a name".into()));
     }
+    let kind = parse_kind(kind.as_deref())?;
     crate::db::projects::get(&state.pool, project_id).await?;
-    docs_db::create(&state.pool, project_id, title, INVITATION).await
+    let (markdown, diagram) = empty_of(kind);
+    docs_db::create_kind(&state.pool, project_id, title, kind, markdown, diagram).await
 }
 
 #[tauri::command]
@@ -38,17 +87,39 @@ pub async fn save_doc(
     state: State<'_, AppState>,
     id: i64,
     markdown: Option<String>,
+    diagram: Option<String>,
     title: Option<String>,
     label: Option<String>,
 ) -> AppResult<Doc> {
-    docs_db::update(
+    docs_db::update_with(
         &state.pool,
         id,
         markdown.as_deref(),
+        diagram.as_deref(),
         title.as_deref(),
         label.as_deref(),
     )
     .await
+}
+
+/// "Rather draw it?" — change a gloom's type, but only while it is untouched.
+/// Once it holds a written word or a placed node, its type is what you made,
+/// and switching would throw that away. The rule lives here, not in the UI that
+/// offers the switch, so no path round it can lose a note.
+#[tauri::command]
+pub async fn set_doc_kind(state: State<'_, AppState>, id: i64, kind: String) -> AppResult<Doc> {
+    let kind = parse_kind(Some(&kind))?;
+    let doc = docs_db::get(&state.pool, id).await?;
+    if doc.kind == kind.as_str() {
+        return Ok(doc);
+    }
+    if !is_untouched(&doc) {
+        return Err(AppError::BadInput(
+            "this gloom has content now; its type can only change while it is empty".into(),
+        ));
+    }
+    let (markdown, diagram) = empty_of(kind);
+    docs_db::set_kind(&state.pool, id, kind, markdown, diagram).await
 }
 
 #[tauri::command]
@@ -102,6 +173,54 @@ pub fn export_note(path: String, markdown: String) -> AppResult<String> {
 
     std::fs::write(p, markdown)?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    fn doc(kind: &str, markdown: &str, diagram: Option<&str>) -> Doc {
+        Doc {
+            id: 1,
+            project_id: 1,
+            title: "x".into(),
+            label: None,
+            markdown: markdown.into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            topic_id: None,
+            position: 0,
+            kind: kind.into(),
+            diagram: diagram.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn a_text_gloom_is_untouched_while_it_is_the_invitation() {
+        assert!(is_untouched(&doc("text", INVITATION, None)));
+        assert!(is_untouched(&doc("text", "  \n", None)));
+        assert!(!is_untouched(&doc("text", "Billing charges once.", None)));
+    }
+
+    #[test]
+    fn a_diagram_is_untouched_while_it_has_no_nodes() {
+        assert!(is_untouched(&doc("diagram", "", Some(EMPTY_DIAGRAM))));
+        // Edges cannot exist without nodes, but a note is a node: one note is content.
+        assert!(!is_untouched(&doc("diagram", "", Some(r#"{"nodes":[{"id":"a","kind":"note"}],"edges":[]}"#))));
+    }
+
+    /// "I cannot read it" must never be taken for "there is nothing in it".
+    #[test]
+    fn an_unreadable_canvas_is_not_untouched() {
+        assert!(!is_untouched(&doc("diagram", "", Some("{not json"))));
+        assert!(!is_untouched(&doc("mystery", "", None)));
+    }
+
+    #[test]
+    fn an_unknown_type_is_refused() {
+        assert!(parse_kind(Some("slides")).is_err());
+        assert_eq!(parse_kind(None).unwrap(), Kind::Text);
+    }
 }
 
 #[cfg(test)]

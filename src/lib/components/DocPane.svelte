@@ -27,6 +27,7 @@
     titlebar,
     opened = 0,
     gloom = true,
+    canvas,
   }: {
     markdown: string;
     /** Which gloom this is, so the split can be remembered per gloom. */
@@ -104,6 +105,12 @@
      * mounted either way, because it owns the reach diagram's hover and trace.
      */
     gloom?: boolean;
+    /**
+     * A diagram gloom: the Gloom side is this canvas instead of the note. There
+     * is nothing to walk and no text to edit, so ▷ Gloom, Edit and the font
+     * stepper stand down, and ⌘R / ⌘E do nothing. The Woop is unchanged.
+     */
+    canvas?: import("svelte").Snippet;
   } = $props();
 
   /**
@@ -1054,11 +1061,12 @@
     // exit on them too meant that anything which emptied `steps` mid-read (a
     // re-render landing between two files, a note edited elsewhere) locked you
     // in: the button vanished and ⌘R was refused by the same test.
-    if (reading || (canRead && !editing && stops.length)) toggleReading();
+    if (reading || (canRead && !editing && stops.length && !canvas)) toggleReading();
     return reading;
   }
 
   export function toggleEdit() {
+    if (canvas) return;
     if (editing) {
       editing = false;
       return;
@@ -1260,7 +1268,9 @@
     for (const r of container.querySelectorAll<HTMLElement>(".doc code.ref[data-path]")) {
       if (r.dataset.path) reached.add(r.dataset.path);
     }
-    onrefs?.(reached);
+    // A diagram reports its own (the shell reads its nodes); this empty note
+    // must not overwrite that with nothing.
+    if (!canvas) onrefs?.(reached);
   });
 
   // Mark the focused row, so both panes show the same selection — and repaint
@@ -1336,7 +1346,9 @@
         </button>
       </div>
     {/if}
-    {#if showNote}
+    {#if showNote && canvas}
+      {#if dirty}<span class="dot" title="unsaved"></span>{/if}
+    {:else if showNote}
       {#if dirty}<span class="dot" title="unsaved"></span>{/if}
       {#if reading || (canRead && !editing && stops.length)}
         <button
@@ -1390,7 +1402,13 @@
       </div>
     {/if}
 
-    <div class="noteregion" class:hidden={!showNote} bind:this={body} onscroll={onDocScroll}>
+    {#if showNote && canvas}
+      <div class="canvasregion">
+        {@render canvas()}
+      </div>
+    {/if}
+
+    <div class="noteregion" class:hidden={!showNote || !!canvas} bind:this={body} onscroll={onDocScroll}>
     {#if editing}
       <div class="editwrap">
         <textarea
@@ -1704,6 +1722,13 @@
   }
   .noteregion.hidden {
     display: none;
+  }
+  /* A diagram's canvas takes the whole region the note would have. */
+  .canvasregion {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    position: relative;
   }
 
   .dot {

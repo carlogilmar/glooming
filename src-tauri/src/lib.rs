@@ -32,6 +32,7 @@ pub fn run() {
             commands::files::blame_file,
             commands::docs::create_doc,
             commands::docs::save_doc,
+            commands::docs::set_doc_kind,
             commands::docs::load_doc,
             commands::docs::list_docs,
             commands::docs::delete_doc,

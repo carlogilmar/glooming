@@ -17,6 +17,7 @@
   import { createMarkdownIt } from "$lib/markdownit";
   import { byRecent, factsOf, groupsOf, matches, moveGloom, moveTopic, type Group } from "$lib/hub";
   import { parseTags, tagHue } from "$lib/tags";
+  import { proseOf } from "$lib/diagram";
   import { when } from "$lib/when";
 
   let {
@@ -99,7 +100,7 @@
   // One renderer for every gloom — the note's own, so the Hub and the note can
   // never disagree about what is broken.
   const md = $derived(createMarkdownIt(files, null, known, labels));
-  const facts = $derived(new Map(data.glooms.map((g) => [g.id, factsOf(g.markdown, md, index, files, labels)])));
+  const facts = $derived(new Map(data.glooms.map((g) => [g.id, factsOf(proseOf(g), md, index, files, labels)])));
   const brokenCount = $derived([...facts.values()].filter((f) => f.broken.length).length);
 
   const shown = (id: number) => {
@@ -410,6 +411,14 @@
     onpointerdown={(e) => press(e, "gloom", g.id, g.title || "Unnamed gloom")}
   >
     {#if lead !== null}<span class="n">{lead}</span>{/if}
+    {#if g.kind === "diagram"}
+      <!-- Text is the default and carries no mark; a diagram says what it is,
+           with the new-gloom card's own picture, shrunk. -->
+      <svg class="kind" viewBox="0 0 16 12" aria-label="Diagram"><title>Diagram</title>
+        <rect x="5" y="0.75" width="6" height="3.5" rx="1" /><rect x="0.75" y="7.75" width="6" height="3.5" rx="1" />
+        <rect x="9.25" y="7.75" width="6" height="3.5" rx="1" /><path d="M8 4.25 L3.75 7.75 M8 4.25 L12.25 7.75" />
+      </svg>
+    {/if}
     <span class="title" class:untitled={!g.title}>{g.title || "Unnamed gloom"}</span>
     <span class="gap"></span>
     {#if where}<span class="where" title="Topic">{where}</span>{/if}
@@ -604,7 +613,7 @@
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     <div class="qscrim" onclick={(e) => e.target === e.currentTarget && (looking = null)}>
       <div class="quick">
-        <div class="crumb">{topicName(lookingAt.id)}</div>
+        <div class="crumb">{topicName(lookingAt.id)}{lookingAt.kind === "diagram" ? " · diagram" : ""}</div>
         <h3 class:untitled={!lookingAt.title}>{lookingAt.title || "Unnamed gloom"}</h3>
         <div class="ptags">
           {#each parseTags(lookingAt.label) as t (t)}
@@ -622,19 +631,21 @@
         {/if}
         {#if f.modules.length}
           <div class="walk">
-            {#each f.modules as m, i (m)}{#if i}<span> → </span>{/if}{m}{/each}
+            <!-- A note walks its modules in order; a diagram is explored, so its
+                 modules are a set, not a path. -->
+            {#each f.modules as m, i (m)}{#if i}<span>{lookingAt.kind === "diagram" ? " · " : " → "}</span>{/if}{m}{/each}
           </div>
         {/if}
         <div class="prose">
           {#if f.lead}
             {@html f.lead}
           {:else}
-            <p class="fade">Nothing written yet.</p>
+            <p class="fade">{lookingAt.kind === "diagram" ? (f.refs ? "No notes on it." : "Nothing placed yet.") : "Nothing written yet."}</p>
           {/if}
         </div>
         <div class="acts">
           <button class="tbtn primary" onclick={() => open(lookingAt.id)}>Open</button>
-          {#if f.refs}
+          {#if f.refs && lookingAt.kind !== "diagram"}
             <button class="read" onclick={() => open(lookingAt.id, true)}>▷ Gloom</button>
           {/if}
           <button class="del" class:armed={confirmingDelete} onclick={() => remove(lookingAt.id)}>
@@ -980,6 +991,14 @@
     font-size: 10px;
     text-align: right;
     color: var(--fg-faint);
+  }
+  .kind {
+    flex: none;
+    width: 14px;
+    height: 11px;
+    fill: none;
+    stroke: var(--gloom-deep);
+    stroke-width: 1.2;
   }
   .title {
     flex-shrink: 0;

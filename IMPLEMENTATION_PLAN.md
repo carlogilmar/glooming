@@ -456,10 +456,40 @@ notes beside it. What changed, and why, in the order it was decided:
 | Import with a branch check | (export/import being redesigned) | there is no snapshot left to validate |
 | `▷ Read`, then `▷ LGTM` | `▷ Gloom` / `▶ Glooming` | *to gloom* is to read a codebase this way |
 | Every module gets the same views | **Behaviour views**: a `use Broadway` module adds its wiring and lifecycle | a module that implements a behaviour is best read through what that behaviour is — the first of a family (GenServer, Oban next) |
+| A gloom is prose | A gloom is **text or a diagram**, chosen when it is named | some understanding is a shape before it is a sentence; a canvas of live references, explored by clicking, is the same idea as a chip in prose |
 
 Schema: `0004` dropped `doc_files` and the snapshot columns and gave glooms a
-`project_id`; `0005` added `topics` and a gloom's `topic_id` / `position`. A
+`project_id`; `0005` added `topics` and a gloom's `topic_id` / `position`;
+`0006` added a gloom's `kind` and its `diagram` (the canvas, as JSON). A
 project index (`index.rs`, a `defmodule` line scan) maps every module to its file,
 so a reference resolves across the codebase and read mode can walk into files
 nobody opened. The details, and everything that was built and then cut, are in
 `CLAUDE.md`.
+
+## 11. Diagram glooms (2026-12)
+
+`mockup/diagrams.html` is the contract; `CLAUDE.md` (*Diagram glooms*) has the
+detail. The short version of the reasoning:
+
+- **A second type, not a block in the note.** A fenced diagram syntax was
+  considered and declined: it would spend the pane on a text format nobody wants
+  to type, and it would reopen the cut `lgtm:*` blocks. A diagram gloom gives
+  the whole Gloom side to a canvas.
+- **Nodes are references; nothing else is.** A node is the same text a chip is —
+  `MyApp.Billing`, `…charge`, `…charge/2`, `…charge/2:3-6` — resolved live by
+  the same resolver, struck through when gone. Lines and their labels are plain
+  drawing and words. A first cut checked each line against the code's real calls
+  and drew it solid or dashed; it needed explaining, so it went.
+- **Explored, not walked.** No read mode: clicking a node selects its code, as
+  clicking a chip does. Lines flow on focus only.
+- **Stored as JSON beside the prose**, in `docs.diagram`. It holds references,
+  your words and positions — never code — so "a gloom stores your words and
+  nothing else" still holds, with positions the one thing that is not words.
+- **One opinion about health.** The Hub, the file loader and search read a
+  diagram through `diagramProse`, its nodes written out as references, so the
+  note's renderer and resolver judge both kinds. A second resolver would be a
+  second opinion.
+- **The type is cheap to get wrong.** Last-used preselected; switchable while the
+  gloom is empty, enforced in the backend (`set_doc_kind`, `is_untouched`).
+- **Svelte Flow** (`@xyflow/svelte`) for the canvas — dragging, connecting,
+  zoom, selection and resizing are not where this tool's ideas are.

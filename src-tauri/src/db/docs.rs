@@ -1,10 +1,10 @@
 //! Gloom persistence. Plain sqlx; the commands layer stays thin.
 
-use super::models::{Doc, DocSummary};
+use super::models::{Doc, DocSummary, Kind};
 use crate::error::{AppError, AppResult};
 use sqlx::SqlitePool;
 
-const SUMMARY_COLS: &str = "id, project_id, title, label, created_at, updated_at";
+const SUMMARY_COLS: &str = "id, project_id, title, label, kind, created_at, updated_at";
 
 pub fn now() -> String {
     time::OffsetDateTime::now_utc()
@@ -12,24 +12,39 @@ pub fn now() -> String {
         .unwrap_or_default()
 }
 
+/// A text gloom. Most callers — and every test written before diagrams — mean
+/// this one.
 pub async fn create(
     pool: &SqlitePool,
     project_id: i64,
     title: &str,
     markdown: &str,
 ) -> AppResult<Doc> {
+    create_kind(pool, project_id, title, Kind::Text, markdown, None).await
+}
+
+pub async fn create_kind(
+    pool: &SqlitePool,
+    project_id: i64,
+    title: &str,
+    kind: Kind,
+    markdown: &str,
+    diagram: Option<&str>,
+) -> AppResult<Doc> {
     let ts = now();
     // A new gloom lands at the top of Unsorted: it has no place yet, and the
     // top is where you will look for the one you just started.
     let id = sqlx::query(
-        "INSERT INTO docs (project_id, title, markdown, created_at, updated_at, position)
-         VALUES (?, ?, ?, ?, ?,
+        "INSERT INTO docs (project_id, title, kind, markdown, diagram, created_at, updated_at, position)
+         VALUES (?, ?, ?, ?, ?, ?, ?,
                  (SELECT COALESCE(MIN(position), 0) - 1 FROM docs
                    WHERE project_id = ? AND topic_id IS NULL))",
     )
     .bind(project_id)
     .bind(title)
+    .bind(kind.as_str())
     .bind(markdown)
+    .bind(diagram)
     .bind(&ts)
     .bind(&ts)
     .bind(project_id)
@@ -57,15 +72,29 @@ pub async fn update(
     title: Option<&str>,
     label: Option<&str>,
 ) -> AppResult<Doc> {
+    update_with(pool, id, markdown, None, title, label).await
+}
+
+/// `update`, with the diagram as one more optional field.
+pub async fn update_with(
+    pool: &SqlitePool,
+    id: i64,
+    markdown: Option<&str>,
+    diagram: Option<&str>,
+    title: Option<&str>,
+    label: Option<&str>,
+) -> AppResult<Doc> {
     sqlx::query(
         "UPDATE docs
             SET markdown   = COALESCE(?, markdown),
+                diagram    = COALESCE(?, diagram),
                 title      = COALESCE(?, title),
                 label      = COALESCE(?, label),
                 updated_at = ?
           WHERE id = ?",
     )
     .bind(markdown)
+    .bind(diagram)
     .bind(title)
     .bind(label)
     .bind(now())
@@ -73,6 +102,27 @@ pub async fn update(
     .execute(pool)
     .await?;
 
+    get(pool, id).await
+}
+
+/// Change what a gloom is, replacing its content with the new type's empty
+/// state. Whether it is safe to — that nothing written would be lost — is the
+/// caller's question (`commands::docs::is_untouched`); this only does it.
+pub async fn set_kind(
+    pool: &SqlitePool,
+    id: i64,
+    kind: Kind,
+    markdown: &str,
+    diagram: Option<&str>,
+) -> AppResult<Doc> {
+    sqlx::query("UPDATE docs SET kind = ?, markdown = ?, diagram = ?, updated_at = ? WHERE id = ?")
+        .bind(kind.as_str())
+        .bind(markdown)
+        .bind(diagram)
+        .bind(now())
+        .bind(id)
+        .execute(pool)
+        .await?;
     get(pool, id).await
 }
 
@@ -98,7 +148,8 @@ pub async fn in_project(pool: &SqlitePool, project_id: i64) -> AppResult<Vec<Doc
 /// A project's glooms, most recently touched first. `query` matches the name
 /// and the tags — a tag you cannot search by is decoration — and the prose,
 /// because "the one where I worked out the retry" is usually remembered by what
-/// it says rather than what it is called.
+/// it says rather than what it is called. A diagram's words are in its JSON, so
+/// that is searched too.
 pub async fn list(
     pool: &SqlitePool,
     project_id: i64,
@@ -111,11 +162,13 @@ pub async fn list(
             let sql = format!(
                 "SELECT {SUMMARY_COLS} FROM docs
                   WHERE project_id = ?
-                    AND (title LIKE ? OR COALESCE(label, '') LIKE ? OR markdown LIKE ?)
+                    AND (title LIKE ? OR COALESCE(label, '') LIKE ? OR markdown LIKE ?
+                         OR COALESCE(diagram, '') LIKE ?)
                   ORDER BY updated_at DESC LIMIT ?"
             );
             Ok(sqlx::query_as::<_, DocSummary>(&sql)
                 .bind(project_id)
+                .bind(&like)
                 .bind(&like)
                 .bind(&like)
                 .bind(&like)
@@ -195,6 +248,61 @@ mod tests {
         assert_eq!(list(&pool, p, Some("weather"), 10).await.unwrap().len(), 1);
         assert_eq!(list(&pool, p, Some("backoff"), 10).await.unwrap().len(), 1);
         assert!(list(&pool, p, Some("nothing-like-this"), 10).await.unwrap().is_empty());
+    }
+
+    /// Every gloom written before types existed is text, with no canvas.
+    #[tokio::test]
+    async fn a_gloom_is_text_unless_made_a_diagram() {
+        let pool = test_pool().await;
+        let p = project(&pool, "/code/app").await;
+        let doc = create(&pool, p, "Billing", "prose").await.unwrap();
+        assert_eq!(doc.kind, "text");
+        assert_eq!(doc.diagram, None);
+
+        let d = create_kind(&pool, p, "Flow", Kind::Diagram, "", Some(r#"{"nodes":[],"edges":[]}"#))
+            .await
+            .unwrap();
+        assert_eq!(d.kind, "diagram");
+        assert!(d.diagram.unwrap().contains("nodes"));
+    }
+
+    /// Autosaving a canvas must not touch the name, and saving the name must not
+    /// touch the canvas — the same rule the markdown already follows.
+    #[tokio::test]
+    async fn saving_a_diagram_leaves_the_rest_alone() {
+        let pool = test_pool().await;
+        let p = project(&pool, "/code/app").await;
+        let d = create_kind(&pool, p, "Flow", Kind::Diagram, "", Some("{}")).await.unwrap();
+
+        let saved = update_with(&pool, d.id, None, Some(r#"{"nodes":[1]}"#), None, None).await.unwrap();
+        assert_eq!(saved.diagram.as_deref(), Some(r#"{"nodes":[1]}"#));
+        assert_eq!(saved.title, "Flow");
+
+        let renamed = update(&pool, d.id, None, Some("Charging"), None).await.unwrap();
+        assert_eq!(renamed.diagram.as_deref(), Some(r#"{"nodes":[1]}"#), "the canvas must survive a rename");
+    }
+
+    #[tokio::test]
+    async fn a_diagram_is_found_by_the_words_on_it() {
+        let pool = test_pool().await;
+        let p = project(&pool, "/code/app").await;
+        create_kind(&pool, p, "Flow", Kind::Diagram, "", Some(r#"{"nodes":[{"text":"the retry has no backoff"}]}"#))
+            .await
+            .unwrap();
+        let found = list(&pool, p, Some("backoff"), 10).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, "diagram");
+    }
+
+    #[tokio::test]
+    async fn set_kind_replaces_the_content() {
+        let pool = test_pool().await;
+        let p = project(&pool, "/code/app").await;
+        let doc = create(&pool, p, "Billing", "invitation").await.unwrap();
+        let d = set_kind(&pool, doc.id, Kind::Diagram, "", Some("{}")).await.unwrap();
+        assert_eq!((d.kind.as_str(), d.markdown.as_str(), d.diagram.as_deref()), ("diagram", "", Some("{}")));
+        let t = set_kind(&pool, doc.id, Kind::Text, "again", None).await.unwrap();
+        assert_eq!((t.kind.as_str(), t.diagram), ("text", None));
     }
 
     /// Saving into a gloom that has been deleted must fail loudly.

@@ -2,9 +2,10 @@ use serde::{Deserialize, Serialize};
 
 /// A gloom: a note in a project's knowledge base.
 ///
-/// Prose and nothing else. There is no snapshot of the code and no list of the
-/// files it covers — the code is always read live from disk, and the modules a
-/// gloom is about are whatever its prose names.
+/// Your words and references, nothing else — prose for a text gloom, a canvas
+/// of references and notes for a diagram. There is no snapshot of the code and
+/// no list of the files it covers: the code is always read live from disk, and
+/// the modules a gloom is about are whatever its prose or its nodes name.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct Doc {
@@ -21,6 +22,36 @@ pub struct Doc {
     pub topic_id: Option<i64>,
     /// Its place within that topic.
     pub position: i64,
+    /// `text` or `diagram` — see `Kind`.
+    pub kind: String,
+    /// The canvas as JSON, for a diagram; `None` for text. The frontend owns its
+    /// shape (`diagram.ts`); Rust stores it and reads it only to ask whether a
+    /// diagram is still empty.
+    pub diagram: Option<String>,
+}
+
+/// What a gloom is: prose walked with ▷ Gloom, or a diagram you explore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Text,
+    Diagram,
+}
+
+impl Kind {
+    pub fn parse(s: &str) -> Option<Kind> {
+        match s {
+            "text" => Some(Kind::Text),
+            "diagram" => Some(Kind::Diagram),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Text => "text",
+            Kind::Diagram => "diagram",
+        }
+    }
 }
 
 /// A section of the Hub: a name and a place in the reading order.
@@ -62,6 +93,7 @@ pub struct DocSummary {
     pub project_id: i64,
     pub title: String,
     pub label: Option<String>,
+    pub kind: String,
     pub created_at: String,
     pub updated_at: String,
 }

@@ -17,7 +17,12 @@ code in the order your prose takes it, across modules — including ones nobody
 opened. A project collects glooms, one per thing you worked out, arranged in the
 Hub by topic.
 
-A gloom stores your prose and nothing else. The code is **always read live**, so
+A gloom is **text or a diagram**, chosen when it is named. A diagram gloom is a
+canvas of references you place and connect, explored by clicking rather than
+walked — every node opens its code (see *Diagram glooms*).
+
+A gloom stores your words and references and nothing else — prose, or a canvas
+of nodes, notes and lines. The code is **always read live**, so
 a reference finds its function wherever it has moved, and strikes itself through
 when it is gone.
 
@@ -85,8 +90,9 @@ Deliberately identical to Alexandria and Xray, so all three are one stack.
 - **Frontend**: SvelteKit + `adapter-static` (SPA, **no SSR** — enforced by
   `src/routes/+layout.ts`), Svelte 5 runes (`$state` / `$derived` / `$effect`),
   Tailwind 4, TypeScript. `markdown-it` for the Gloom and the moduledoc,
-  `highlight.js` (core build, Elixir only) for code. (`d3-hierarchy` drew the
-  treemap and left with it.)
+  `highlight.js` (core build, Elixir only) for code. `@xyflow/svelte` (Svelte
+  Flow 1.x) draws diagram glooms. (`d3-hierarchy` drew the treemap and left
+  with it.)
   `ignore` (Rust) walks the project with `.gitignore` honoured.
 - **Backend**: Rust + Tauri 2, `sqlx` against SQLite, `tree-sitter` +
   `tree-sitter-elixir` for parsing. DB at
@@ -226,6 +232,7 @@ rm -rf src-tauri/target      # then build as usual; ~2 min from cold
 mockup/workspace.html          THE CONTRACT for the project model: home, exploring, writing, glooming
                                (its sidebar-of-glooms and split pane were since replaced — see the Hub, Woop and Gloom)
 mockup/hub.html                the Hub: topics in columns, Recent, quick look (its modal state was cut)
+mockup/diagrams.html           diagram glooms: the canvas, nodes as references, notes, lines; choosing the type
 mockup/broadway.html           the Broadway Woop: how start_link wires it, and the lifecycle graph
 mockup/index.html              the original single-file contract — parser line numbers are pinned to it
 mockup/deps.html               the reach diagram's visual contract
@@ -264,7 +271,9 @@ src/
       FnPalette.svelte         ⌘P — jump to a function by name
       RefMenu.svelte           / — insert a reference to the module on screen or one of its functions
       HelpModal.svelte         ? — the six shortcuts
-      NewGloomModal.svelte     ⌘N — a new gloom's name, asked before it exists
+      NewGloomModal.svelte     ⌘N — a new gloom's name and type, asked before it exists
+      diagram/                 a diagram gloom's canvas (Svelte Flow): DiagramCanvas → DiagramFlow,
+                               RefNode, NoteNode, GloomEdge, Picker
       Divider.svelte           the draggable split between code and the right pane, double-click reset
       Hub.svelte               the project's front page and ⌘K: topics, Recent, filter, quick look, delete
     stores/
@@ -281,6 +290,8 @@ src/
     when.ts                    relative dates
     deps.ts                    draws the reach diagram (see mockup/deps.html)
     tags.ts                    a gloom's tags, in docs.label
+    diagram.ts                 a diagram's stored shape, parsing it forgivingly, and its nodes written out as prose
+    diagramContext.ts          what nodes and edges get from the canvas (the resolver, hover, edits)
     hub.ts                     what the Hub says about a gloom (by rendering it), grouping, moves
     moduledoc.ts               a module's @moduledoc, rendered for the Woop, with its headings
     broadway.ts                the Broadway Woop: wiring + lifecycle, hand-written SVG
@@ -298,12 +309,13 @@ src-tauri/
     db/projects.rs             remembered folders and their gloom counts
     db/topics.rs               the Hub's topics, and arranging glooms in them
     commands/files.rs          open a file (always live), branch, blame
-    commands/docs.rs           gloom CRUD, the new-gloom invitation, export_note (no UI yet)
+    commands/docs.rs           gloom CRUD, the new-gloom invitation, set_doc_kind, export_note (no UI yet)
     commands/hub.rs            the Hub's payload, topic CRUD, arrange
     commands/projects.rs       open a folder, walk every file in it, index its modules
   migrations/0001…0003         history
   migrations/0004_glooms_in_a_project.sql   drops snapshots and file sets; glooms belong to a project
   migrations/0005_topics.sql   topics, and a gloom's topic and place
+  migrations/0006_diagram_glooms.sql   a gloom's kind, and a diagram's canvas as JSON
   tests/pipeline.rs            end-to-end parse checks, pinned to the mockup
 ```
 
@@ -1445,6 +1457,98 @@ place on both sides of the window.
 - **A confirmation lands on the control, not in a toast**, and replaces it rather
   than sitting beside it, or the row shifts every time you use it.
 
+### Diagram glooms
+
+`mockup/diagrams.html` is the contract. A gloom has a **kind**: `text` (prose,
+walked with `▷ Gloom`) or `diagram` (a canvas, explored). Every gloom from before
+diagrams is text — the migration's default.
+
+**Choosing it is made cheap rather than removed.** `NewGloomModal` asks the name
+first, then two cards with a picture each of what you will get. The type you used
+last is preselected (`gloomKind` in storage), so the common case is still name,
+↵; ↑/↓ switch the type without leaving the field; the button says what it will
+make. While a gloom is still what it was created as, it offers the other type —
+*Rather draw it?* in a text gloom's title row, *Rather write it?* in an empty
+canvas — and the offer leaves with the first word or the first node.
+`set_doc_kind` enforces that in the backend (`is_untouched`): a text gloom is
+untouched while it is the invitation, a diagram while it has no nodes, and a
+canvas that cannot be read is **not** untouched — "I cannot tell" is never taken
+for "there is nothing to lose".
+
+**The canvas is the whole Gloom side.** `DocPane` takes a `canvas` snippet; with
+one, the note region is hidden and `▷ Gloom`, Edit and the font stepper stand
+down (`toggleRead` / `toggleEdit` do nothing). The Woop is unchanged. No markdown
+and no syntax: a fenced diagram format was considered and declined — it spends
+the pane on text nobody wants to type and would reopen the cut `lgtm:*` blocks.
+
+**Nodes are references; nothing else on the canvas is.**
+
+| On the canvas | What it is | Clicking it |
+|---|---|---|
+| a node | a reference — `MyApp.Billing`, `…charge`, `…charge/2`, `…charge/2:3-6` — resolved live by `refResolver`, the note's own | selects its code, exactly as a chip does (a module opens and selects nothing) |
+| a note | your words, beside the picture; no handles, so nothing connects to it | nothing |
+| a line | drawn top to bottom from a node's ● to another node, with an optional label in plain words | selects the line, for its label or Delete — the code pane is left alone |
+
+A first cut checked each line against the code's real calls, drew a true call
+solid and a claim dashed, and selected the call site on click. In use the
+difference needed explaining, so it went — the arc diagram's lesson again.
+
+A node has five honest states: resolved; **gone** (struck through, amber dashed);
+**ambiguous** (names several modules — write the full name); **reading…** (its
+module is in the project and not loaded yet — "not read yet" is not "gone"); and
+**not in this project**. Every node starts plain; colour is a **mark** you choose
+from four swatches in the selected node's toolbar (`--read`, `--pub`, `--mark`,
+`--syn-at` — never the accent, which means selected, or amber, which means gone).
+
+**Building is reading.** Double-click the pane (or `+ Node`) for the picker — the
+project's modules, and the functions of every file read so far; a highlighted
+module's file is read on the way past, so its functions arrive under it. Inserted
+as `/` inserts in prose: full module name, no arity. `+ Add charge` appears in
+the canvas toolbar while a function is selected in the code. Dropping a line on
+empty space opens the picker there and joins the new node to it — the one case a
+node arrives connected, because you drew that line. Anything added otherwise
+arrives on its own.
+
+**Lines flow on focus only**: the lines touching the hovered or selected node
+carry a short run from start to end (`--slow`, `pathLength="1"` so speed does not
+depend on length). Always-on was tried in the mockup and cut — a whole canvas
+moving says nothing about where to look, and the ambient budget is spent. Under
+reduced motion nothing travels; the arrowheads carry direction.
+
+**Stored as JSON in `docs.diagram`** (`diagram.ts` owns the shape; Rust only asks
+whether it is empty). `parseDiagram` is forgiving — an unknown field, a node with
+no reference, a line to a note or to nothing are dropped, and unreadable JSON is
+an empty canvas — because a diagram that will not open is worse than one missing
+a dangling line. `serializeDiagram` is stable, so "did it change" is a string
+compare.
+
+**One opinion about health.** The Hub, the file loader (`namedPaths`), the tree's
+dots and search all read a diagram through `diagramProse` — its nodes written out
+as inline-code references and its notes as paragraphs, in reading order (top to
+bottom, then left to right). `factsOf` then judges it with the note's own
+renderer and resolver, so a struck-through node is `⚠` in the Hub exactly as a
+struck-through chip is, and a note is its lead. A diagram row carries a small
+picture of a diagram; its quick look lists modules with `·`, not `→`, because a
+canvas is a set, not a path, and offers no `▷ Gloom`.
+
+**Undo is per gesture.** `⌘Z` / `⇧⌘Z` (and `⌘Y`), 100 deep. Every change is
+reported to the shell, which saves on the usual 800ms beat, but a snapshot is
+kept only when a gesture **ends** — a drag is one step, not sixty frames of one,
+and an edit is the text you committed. Edits, drags and resizes bracket
+themselves with `ctx.editing(true/false)`; a node or line removed mid-edit ends
+its edit in `onDestroy`, or the canvas would hold snapshots forever. The
+bookkeeping is plain `let`, never `$state` — the effect that reports changes reads
+the nodes and must not write what it reads.
+
+**Svelte Flow notes.** The node and edge components are registered in
+`nodeTypes` / `edgeTypes`, not rendered as tags, so `component-audit.py` accepts a
+component in a `*Types` map **only if that map is passed** to a component. The
+wrapper Svelte Flow puts round each node is stripped of its own styling — the
+node components draw themselves — and its `--xy-*` tokens are set from the app's.
+Wheel pans and a pinch zooms (`panOnScroll`, `zoomOnPinch`); double-click is the
+picker, not zoom. The attribution link is hidden: in a Tauri window it would
+navigate the app's own webview away.
+
 ### Six keys, and `?` lists only them
 
 | Key | Does |
@@ -2115,9 +2219,9 @@ by subtracting their own height (`sizeLead`).
 
 ## Testing
 
-~83 Rust tests cover the parser (modules, configs, test suites), the project
-index and walk, the git parsing, and the DB layer (projects, glooms, topics and
-arranging them). `tests/pipeline.rs` runs the whole
+~100 Rust tests cover the parser (modules, configs, test suites), the project
+index and walk, the git parsing, and the DB layer (projects, glooms and their
+kinds, topics and arranging them). `tests/pipeline.rs` runs the whole
 chain against `tests/fixtures/accounts.ex`, which is the exact file
 `mockup/index.html` draws — asserting the click-target line numbers
 `12, 20, 24, 30, 36`, the full body spans `12–17, 20–22, 24–26, 36–41`, and the
