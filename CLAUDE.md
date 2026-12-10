@@ -11,7 +11,9 @@ opens the next module, and your trail is walkable with `⌘[` / `⌘]`.
 Writing is optional. When there is something worth keeping you start a
 **gloom** — a note in the project's knowledge base, in your own words, whose
 references name any function in the codebase by its full module name. The right
-pane flips between the Woop and the Gloom (`⌘1` / `⌘2` / `⌘J`). Clicking a
+pane shows the file's Woop, or — once you open one — your gloom, with the
+file's Woop laid over it as a sheet when you ask for it (`⌘2`, and `⌘3` back;
+`⌘1` is the Hub). Clicking a
 reference focuses it in the code, and **glooming** (`▷ Gloom`, `⌘R`) walks the
 code in the order your prose takes it, across modules — including ones nobody
 opened. A project collects glooms, one per thing you worked out, arranged in the
@@ -270,7 +272,8 @@ src/
       FileIcon.svelte          the tree's icons: folder, the Elixir drop, a page per kind
       FnPalette.svelte         ⌘P — jump to a function by name
       RefMenu.svelte           / — insert a reference to the module on screen or one of its functions
-      HelpModal.svelte         ? — the six shortcuts
+      HelpModal.svelte         ? — the seven shortcuts
+      KeyHint.svelte           what the last shortcut did, for a moment under the band
       NewGloomModal.svelte     ⌘N — a new gloom's name and type, asked before it exists
       diagram/                 a diagram gloom's canvas (Svelte Flow): DiagramCanvas → DiagramFlow,
                                RefNode, NoteNode, GloomEdge, Picker
@@ -379,28 +382,27 @@ opening sweep.
 there is no Woop | Gloom switch; the band's wordmark says WOOP, which is why the
 Woop carries no *Start a gloom* bar.
 
-**A project with no glooms has no Hub.** An empty table of contents is not a
-place, so `noGlooms` keeps `hubFull` false, hides `⌂ Hub` (and `⌘K` does
-nothing), and **opens the file tree** — not persisted — so a newcomer starts where
-they can do something: pick a file, read its Woop. `+ New Gloom` is then the only
-action in the band, filled rather than tinted, and a ring leaves it at `--slow`.
-That ring is the one ambient motion added since the first pass, allowed because
-it ends with the first gloom; under reduced motion it holds still. `DocPane`
-stays mounted in that state (`gloom={false}`) because it owns the reach
-diagram's hover and trace wiring. With no file open either, the Woop is not left
-blank — an empty pane read as broken — but says what each side is, Woop and
-Gloom, with `+ New Gloom` under them. A new gloom is named before it exists (see
-below) and starts as the invitation (`INVITATION` in `commands/docs.rs`).
-Opening a gloom lands the code pane on the first module its prose names; closing
-one is done by opening another from the Hub. `close ×` was cut from the band
-once the Hub became the way between glooms: closing to "no gloom" was a state
-nobody went to on purpose.
+**A project with no glooms opens on its entry point.** It does not land on the
+Hub — an empty table of contents is not where to start — but on its
+`Application` module (`entryPoint` in `fileset.ts`: else the shallowest module
+outside the tests), with that file's Woop beside it and the file tree open. The
+Hub is still one tab away, and its empty state says how a gloom starts. (It used
+to have **no Hub at all**, with `+ New Gloom` pulsing alone in the band; both went
+when the band became places.) `DocPane` stays mounted with no gloom open
+(`gloom={false}`) because it owns the reach diagram's hover and trace wiring.
+With no file open either, the Woop is not left blank — an empty pane read as
+broken — but says what each side is. A new gloom is named before it exists (see
+below) and starts as the invitation (`INVITATION` in `commands/docs.rs`), or —
+started from a selection — as that reference. Opening a gloom lands the code pane
+on the first module its prose names.
 
-**The band starts with its actions**: `⌂ Hub` filled in `--gloom` (hollowed while
-you are on the Hub, so it reads "you are here" and a click goes back), then
-`+ New Gloom` tinted in `--gloom-new`, a lilac that means nothing else in the chrome,
-then a hairline and the name. They are the same in every gloom, so they get a
-fixed place instead of drifting after a name of any length.
+**The band holds places, not actions** (`mockup/flow.html`): **HUB** `⌘1`, then
+the open gloom as a tab — its kind's icon, its name in the serif, `⌘3`, and `×`
+to close it — and the wordmark at the right end. The one you are in is filled in
+`--gloom`. The Woop is **not** in the band: it belongs to the file (see *The
+places*). `close ×` came back with this: it was cut when closing led to "no
+gloom", a state nobody went to; closing now leaves you Wooping the file, which is
+somewhere. `+ New Gloom` left the band for the Hub, beside the list it adds to.
 
 **The sidebar** (`⌘B`, or `‹` in its own header; hidden in read mode) is a **file
 tree, the way an editor shows one**. It starts **collapsed** — the Hub and `⌘T` are
@@ -532,7 +534,8 @@ So they are not rebuilt by accident:
 - **Plain line references**, `L25-29` and `billing.ex:25-29`.
 - **Bare-name references** and the thread that resolved them.
 - **The sidebar's gloom list, the `Glooms ▾` picker, the library modal, the Hub
-  as a modal, `close ×`** — the Hub replaced all of them.
+  as a modal, `close ×`** — the Hub replaced all of them. (`close ×` returned in
+  2026-12, on the gloom's tab: see *The places*.)
 - **The split between views and note**, its grip, and `Views | Both | Note` —
   replaced by Woop | Gloom.
 - **Copy / Save…** on the note, pending export/import.
@@ -560,8 +563,8 @@ pushed darker to be legible at all. Four tokens, because a dark surface needs it
 own ink and its own muted grey: `--gloom`, `--gloom-bg`, `--gloom-ink`,
 `--gloom-dim`.
 
-**One line: `⌂ Hub` and `+ New Gloom`, then the wordmark at the right end** — HUB,
-GLOOM or WOOP, the Woop's in its warm hue.
+**One line: HUB and the open gloom's tab, then the wordmark at the right end** —
+HUB, GLOOM or WOOP, the Woop's in its warm hue.
 
 **The gloom's name is the note's title, not the band's.** It sat in the band after
 the actions, where it read as one more label in the chrome; it is now a row under
@@ -1393,7 +1396,47 @@ squares cascade as the pointer enters it. Markers are in user units, or a lit
 line's head grows with its stroke. The outcomes carry no `data-lines`: they are
 where a message ends, not code.
 
+### The places: Hub, Woop, Gloom (2026-12)
+
+`mockup/flow.html` is the contract — a click-through of the whole flow, made
+because the app does two things and the UI blurred them: **Wooping** (exploring
+the code — most of the time, and nothing saved) and **glooming** (explaining it
+in your own words, as text or a diagram — occasional and kept). "Woop your
+codebase" is the pitch, and the UI is built around it now:
+
+- **The Woop is the file's.** Every file has one, shown beside the code by
+  default. With no gloom open it simply is the right pane, and there is no switch.
+- **An open gloom is the right pane**, and the file's Woop is laid **over** it as
+  a sheet when asked for — the code pane's `◉ WOOP` button (drawn only while a
+  gloom is showing; otherwise the Woop is already there) or `⌘2`. The sheet slides
+  in from the code's side and settles short of the gloom's **edge**, a 34px strip
+  of the gloom's own paper with its icon and name: it says the gloom is still
+  there, underneath, and clicking it goes back — so do `⌘3` and esc. Hovering the
+  edge pulls the sheet back 22px, a preview of going back. Under reduced motion
+  the sheet only fades and nothing moves. The gloom stays **mounted** under the
+  sheet, so a diagram's canvas can take a node while the Woop is up.
+- **Three keys, widest first**: `⌘1` the Hub, `⌘2` the Woop, `⌘3` the gloom.
+  `⌘K` still opens the Hub — muscle memory costs nothing to keep.
+- **A gloom grows out of a selection.** The code pane's pill offers *Write about
+  this* / *Draw this* — the action picks the type, and `NewGloomModal` opens
+  `seed`ed: no type cards, the reference shown, a name suggested from it
+  (`How Billing.charge works`, taken with a bare ↵). With a gloom open it offers
+  *Add to "…"* first (confirmed on the button, `Added ✓`), then *Write* and
+  *Draw*. Not while reading mode drives the selection.
+
+Tried and cut on the way, in the mockup: a `WOOP` tab in the band (it sat beside
+the gloom's tab as if they were two places, while both were about the same
+file); the Woop and the gloom side by side (two right-hand panels blurred
+exploring and explaining); swapping the pane outright (the way back was up in the
+band, far from your eyes); a "↩ Back to …" button on the sheet (the edge already
+says it); a teal edge (it read as one more coloured bar, not as the gloom); and
+"Explained in" — the glooms naming a file — atop the Woop (the Woop is what the
+code shows; the tree's dots and the Hub say which glooms touch a file).
+
 ### Woop and Gloom: the right pane shows one at a time
+
+*History: this was the model until 2026-12; see The places, above. The
+`Woop | Gloom` switch is gone, and `gloomSide:<id>` is no longer read.*
 
 **The names.** The note is a **Gloom**; the live views of the code on screen —
 surface, reach, settings, suite — are its **Woop**, after Wooper. One syllable
@@ -1545,18 +1588,21 @@ as `/` inserts in prose: full module name, no arity. A full reference typed out 
 `IC.Pipeline.handle_message/3:5` — is offered first, *as written*, and resolves
 live like any other.
 
-**Create new node** is the main way in, and it lives in the **code pane**, beside
-the selection's pill, only while a diagram gloom is open (`CodePane`'s `onnode`).
+**The selection is the main way in**, and it lives in the **code pane**, beside
+the selection's pill (`CodePane`'s `ongloom`): *Add to "…"* with a gloom open,
+*Write about this* / *Draw this* to start one (see *The places*). It was *Create
+new node*, offered only while a diagram was open, before the flow was redrawn.
 Select lines — click one, ⇧-click another, or drag the line numbers — or a
-function, and the button names what it will add. `selectionRef` decides: a line
+function, and the buttons name what they will add. `selectionRef` decides: a line
 range first, else the review cursor's line, written inside its function by
 `linesRef` (`handle_message/3:5-9`: counted from the `def`, the narrowest
 function, its arity — probed to resolve back to exactly the lines picked); else
 the selected function, every arity. Lines outside every function cannot be a
 reference: the button turns dashed and says so rather than inventing an anchor
-that would drift. Clicking it brings the pane to the Gloom side (the canvas only
-exists there), then `DiagramCanvas.addRef` places the node below the selected one
-or mid-canvas. Adding never toggles the code selection off — `openRef(ref,
+that would drift. Adding to a diagram calls `DiagramCanvas.addRef`, which places the node below the
+selected one or mid-canvas — the canvas stays mounted under the Woop's sheet, so
+it lands either way; adding to a text gloom appends a `- \`ref\`` line (or
+replaces the untouched invitation). Adding never toggles the code selection off — `openRef(ref,
 false)` selects, because `set` would clear the very selection you just made. It
 was a `+ Add` in the canvas toolbar first; the button belongs where the
 selection is. Dropping a line on
@@ -1604,22 +1650,37 @@ Wheel pans and a pinch zooms (`panOnScroll`, `zoomOnPinch`); double-click is the
 picker, not zoom. The attribution link is hidden: in a Tauri window it would
 navigate the app's own webview away.
 
-### Six keys, and `?` lists only them
+### Seven keys, and `?` lists only them
 
 | Key | Does |
 |---|---|
-| `⌘K` | the Hub (again: back to what was open) |
+| `⌘1` | the Hub — every gloom (`⌘K` too) |
+| `⌘2` | the Woop — what this file shows you; over a gloom, as a sheet |
+| `⌘3` | your gloom — back from the sheet or the Hub |
 | `⌘B` | the file tree — the sidebar toggle of VS Code, Zed and Sublime; it was `⌘\` |
 | `⌘N` | a new gloom, from anywhere in a project |
-| `⌘1` | Woop ↔ Gloom |
 | `⌘E` | edit ↔ preview |
 | `⌘R` | reading mode |
+
+The three places are numbered widest first — every gloom, this file, the gloom
+you are writing — so the number says how far out you are going.
+
+**Every command says what it did** (`KeyHint.svelte`, the `keyhint` store): an
+ink capsule under the band — the keys pressed, then the **result**, not the key:
+`⌘B Files hidden`, `⌘R Reading off`, `⌘2 Woop · billing.ex`. A key that could do
+nothing says why, in a quieter ink (`⌘3 No gloom open`, `⌘E A diagram is edited
+on its canvas`), because without it a dead key and a working one look the same —
+nothing moved where you were looking. The canvas's undo and redo report through
+it too. It snaps on in 40ms and a 0.45s transition carries it off ~1s later; a
+press while it is up swaps the words and keeps it lit — *a flash on a repeating
+event is a transition, never keyframes*. Opacity only, so reduced motion has
+nothing to take. Not for vim motions or esc: they fire too often to announce.
 
 All on ⌘, the Mac convention for app commands. **Not Option**: ⌥+letter types a
 character on a Mac layout (⌥E starts an accent), so in the note editor it would
 insert symbols. **Not Ctrl**: ⌃+letter is Cocoa text editing in every field (⌃A,
 ⌃E, ⌃K…). The rest still work — `⌘T`/`⌘O` find, `⌘P` functions, `⌘[`/`⌘]` the
-trail, `⌘S`, the code pane's vim motions — but `?` shows only the six. It was a
+trail, `⌘S`, the code pane's vim motions — but `?` shows only the seven. It was a
 ten-section manual; what you open `?` for is the key you forgot.
 
 ### The two mode toggles are keys as well as buttons

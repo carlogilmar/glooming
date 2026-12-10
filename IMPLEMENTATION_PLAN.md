@@ -456,6 +456,7 @@ notes beside it. What changed, and why, in the order it was decided:
 | Import with a branch check | (export/import being redesigned) | there is no snapshot left to validate |
 | `▷ Read`, then `▷ LGTM` | `▷ Gloom` / `▶ Glooming` | *to gloom* is to read a codebase this way |
 | Every module gets the same views | **Behaviour views**: a `use Broadway` module adds its wiring and lifecycle | a module that implements a behaviour is best read through what that behaviour is — the first of a family (GenServer, Oban next) |
+| Woop \| Gloom, a switch in the right pane | **Places**: the Hub (⌘1), the file's Woop (⌘2) — over an open gloom as a sheet — and the gloom (⌘3); a gloom starts from a selection | exploring and explaining are two activities, not two views of one thing; the Woop belongs to the file (`mockup/flow.html`) |
 | A gloom is prose | A gloom is **text or a diagram**, chosen when it is named | some understanding is a shape before it is a sentence; a canvas of live references, explored by clicking, is the same idea as a chip in prose |
 
 Schema: `0004` dropped `doc_files` and the snapshot columns and gave glooms a

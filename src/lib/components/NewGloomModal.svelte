@@ -12,14 +12,21 @@
   // name, ↵; ↑/↓ switch it without leaving the field; the button says what it
   // will make. And while a gloom is still empty it offers the other type, so a
   // wrong pick here costs one click later.
+  //
+  // Started from a selection (*Write about this* / *Draw this* in the code pane)
+  // it is `seed`ed: the action already picked the type and the first reference
+  // is already in it, so the only question left is the name — and a suggestion
+  // from the reference is offered, taken if you just press ↵.
   import type { GloomKind } from "$lib/ipc";
 
   let {
     oncreate,
     onclose,
+    seed = null,
   }: {
     oncreate: (title: string, kind: GloomKind) => Promise<void> | void;
     onclose: () => void;
+    seed?: { ref: string; label: string; kind: GloomKind } | null;
   } = $props();
 
   const KEY = "gloomKind";
@@ -35,8 +42,12 @@
   let busy = $state(false);
   let input = $state<HTMLInputElement | null>(null);
   const last = lastKind();
-  let kind = $state<GloomKind>(last);
-  const ok = $derived(title.trim().length > 0);
+  // svelte-ignore state_referenced_locally
+  let kind = $state<GloomKind>(seed?.kind ?? last);
+  /** From a selection, a name to accept with ↵: `How Billing.charge works`. */
+  const suggestion = $derived(seed ? `How ${seed.label.split(":")[0]} works` : "");
+  const name = $derived(title.trim() || suggestion);
+  const ok = $derived(name.length > 0);
 
   $effect(() => {
     input?.focus();
@@ -51,7 +62,7 @@
       } catch {
         /* remembered next time if storage comes back */
       }
-      await oncreate(title.trim(), kind);
+      await oncreate(name, kind);
     } finally {
       busy = false;
     }
@@ -82,7 +93,7 @@
       bind:value={title}
       spellcheck="false"
       autocomplete="off"
-      placeholder="How an invoice gets charged"
+      placeholder={suggestion || "How an invoice gets charged"}
       onkeydown={(e) => {
         if (e.key === "Escape") {
           e.preventDefault();
@@ -90,7 +101,7 @@
         }
         // The name is one line, so ↑/↓ are free: they choose the type
         // without leaving the field.
-        if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+        if (!seed && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
           e.preventDefault();
           kind = kind === "text" ? "diagram" : "text";
         }
@@ -99,6 +110,11 @@
       }}
     />
 
+    {#if seed}
+      <p class="seed">
+        A {seed.kind === "diagram" ? "diagram" : "text gloom"}, starting with <code>{seed.label}</code>
+      </p>
+    {:else}
     <div class="kinds" role="radiogroup" aria-label="What kind of gloom">
       <button
         type="button"
@@ -149,9 +165,10 @@
         {#if last === "diagram"}<span class="last">last used</span>{/if}
       </button>
     </div>
+    {/if}
 
     <div class="row">
-      <span class="keys">↑↓ type · ↵ create · esc cancel</span>
+      <span class="keys">{seed ? "↵ create · esc cancel" : "↑↓ type · ↵ create · esc cancel"}</span>
       <button type="button" class="cancel" onclick={onclose}>Cancel</button>
       <button type="submit" class="go" disabled={!ok || busy}>
         {kind === "diagram" ? "Create diagram" : "Create text gloom"}
@@ -209,6 +226,18 @@
   input::placeholder {
     color: color-mix(in srgb, var(--gloom-dim) 60%, transparent);
     font-style: italic;
+  }
+  .seed {
+    margin: 10px 0 4px;
+    font-size: 12px;
+    color: var(--gloom-dim);
+  }
+  .seed code {
+    font: 11.5px var(--mono);
+    color: var(--gloom-ink);
+    background: color-mix(in srgb, var(--gloom-ink) 8%, transparent);
+    padding: 1px 6px;
+    border-radius: 4px;
   }
   .kinds {
     display: grid;

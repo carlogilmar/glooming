@@ -29,6 +29,7 @@
   import GloomEdge from "./GloomEdge.svelte";
   import Picker from "./Picker.svelte";
   import { focus } from "$lib/stores/focus.svelte";
+  import { keyhint } from "$lib/stores/keyhint.svelte";
   import { refResolver } from "$lib/refs";
   import { matchModules } from "$lib/fileset";
   import { provideDiagram } from "$lib/diagramContext";
@@ -159,18 +160,23 @@
     nodes = d.nodes.map(toNode);
     edges = d.edges.map(toEdge);
   }
-  function undo() {
+  /** Returns whether there was anything to undo — the key hint says which. */
+  function undo(): boolean {
     const prev = undoStack.pop();
-    if (prev === undefined) return;
+    if (prev === undefined) return false;
     redoStack.push(committed);
     restore(prev);
+    return true;
   }
-  function redo() {
+  function redo(): boolean {
     const next = redoStack.pop();
-    if (next === undefined) return;
+    if (next === undefined) return false;
     undoStack.push(committed);
     restore(next);
+    return true;
   }
+  const said = (keys: string[], did: boolean, yes: string, no: string) =>
+    keyhint.show(keys, did ? yes : no, !did);
 
   function onKey(e: KeyboardEvent) {
     if (e.key === "Escape" && linking) {
@@ -183,11 +189,11 @@
     const k = e.key.toLowerCase();
     if (k === "z") {
       e.preventDefault();
-      if (e.shiftKey) redo();
-      else undo();
+      if (e.shiftKey) said(["⌘", "⇧", "Z"], redo(), "Redo", "Nothing to redo");
+      else said(["⌘", "Z"], undo(), "Undo", "Nothing to undo");
     } else if (k === "y") {
       e.preventDefault();
-      redo();
+      said(["⌘", "Y"], redo(), "Redo", "Nothing to redo");
     }
   }
 

@@ -444,11 +444,11 @@
 <div class="hub">
   {#if !data.glooms.length && !data.topics.length}
     <div class="first">
-      <h3>Nothing written about {project.name} yet</h3>
+      <h3>Nothing explained about {project.name} yet</h3>
       <p>
-        Explore the code from the sidebar or <kbd>⌘T</kbd>. When you work something out — how a
-        request gets handled, where a session starts — start a gloom. They collect here, in the order
-        a newcomer should read them.
+        Every file has its Woop — open one from the tree or <kbd>⌘T</kbd>. When something clicks, select
+        it in the code and <b>Write about this</b> or <b>Draw this</b>, or start one here. Glooms collect
+        on this page, in the order a newcomer should read them.
       </p>
       <button class="tbtn primary" onclick={onnew}>+ Start a gloom</button>
     </div>

@@ -3,16 +3,18 @@
   //
   // It used to be a manual: every gesture, every view, every reference form, in
   // ten sections. Nobody reads a manual in a modal; what you open `?` for is the
-  // key you forgot. These are the six the app is driven by — everything else is
-  // on screen, or one hover away.
+  // key you forgot. These are the ones the app is driven by — everything else is
+  // on screen, or one hover away. The three places come first, by number,
+  // widest first: every gloom, this file, the gloom you are writing.
 
   let { onclose }: { onclose: () => void } = $props();
 
   const keys: { keys: string[]; what: string }[] = [
-    { keys: ["⌘", "K"], what: "The Hub" },
+    { keys: ["⌘", "1"], what: "The Hub — every gloom" },
+    { keys: ["⌘", "2"], what: "The Woop — what this file shows you" },
+    { keys: ["⌘", "3"], what: "Your gloom" },
     { keys: ["⌘", "B"], what: "Open or close the file tree" },
     { keys: ["⌘", "N"], what: "New gloom" },
-    { keys: ["⌘", "1"], what: "Switch between the Woop and the Gloom" },
     { keys: ["⌘", "E"], what: "Edit the gloom" },
     { keys: ["⌘", "R"], what: "Reading mode" },
   ];

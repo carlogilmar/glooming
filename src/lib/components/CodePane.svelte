@@ -24,7 +24,9 @@
     trail = { back: false, forward: false },
     onback,
     onforward,
-    onnode,
+    ongloom,
+    gloomOpen = null,
+    onwoop,
   }: {
     source: string;
     lang: string | null;
@@ -42,20 +44,43 @@
     onback?: () => void;
     onforward?: () => void;
     /**
-     * A diagram gloom is open: what you select here can become a node. Set by
-     * the shell only then, so a text gloom's code pane offers nothing new.
+     * What a selection can become: the start of a new gloom — *Write about this*
+     * (text) or *Draw this* (diagram), the action picking the type — or one more
+     * reference in the open one (*Add to …*). A gloom grows out of reading, so
+     * the way in is where the selection is.
      */
-    onnode?: (ref: string) => void;
+    ongloom?: (ref: string, act: "add" | "text" | "diagram") => void;
+    /** The gloom open now, if any — what *Add to …* adds to. */
+    gloomOpen?: { title: string; kind: "text" | "diagram" } | null;
+    /**
+     * Bring this file's Woop back over the open gloom. Passed only while a gloom
+     * is showing — with none open the Woop is always there, so there is nothing
+     * for a button to do.
+     */
+    onwoop?: () => void;
   } = $props();
 
+  /** *Add to …* confirms on the control itself, then lets go. */
+  let added = $state(false);
+  let addedTimer: ReturnType<typeof setTimeout> | null = null;
+  function addToGloom(ref: string) {
+    ongloom?.(ref, "add");
+    added = true;
+    if (addedTimer) clearTimeout(addedTimer);
+    addedTimer = setTimeout(() => (added = false), 1400);
+  }
+  const short = (s: string) => (s.length > 26 ? s.slice(0, 25) + "…" : s);
+
   /**
-   * What *Create new node* would add: the lines you selected (⇧-click or a drag
-   * in the gutter), else the cursor's line, as a reference inside their
-   * function — or the selected function. Lines outside every function cannot be
-   * a reference, and the button says so instead.
+   * What the selection would become as a reference: the lines you selected
+   * (⇧-click or a drag), else the cursor's line, inside their function — or the
+   * selected function. Lines outside every function cannot be a reference, and
+   * the buttons say so instead.
    */
+  // Not while reading mode drives the selection: the buttons would come and go
+  // with every step of the walk.
   const nodeCandidate = $derived(
-    onnode
+    ongloom && !focus.reading
       ? selectionRef(outline?.modules ?? [], {
           sig: focus.sig,
           ranges: focus.ranges,
@@ -1058,6 +1083,14 @@
     {/if}
     <span class="spacer"></span>
 
+    {#if onwoop}
+      <!-- The file's own Woop: every file has one. Drawn only while a gloom is
+           showing — otherwise the Woop is already there beside the code. -->
+      <button class="woopbtn" onclick={onwoop} title="What this file shows you, over your gloom (⌘2)">
+        <svg viewBox="0 0 14 12" aria-hidden="true"><path d="M1 6s2.2-4.5 6-4.5S13 6 13 6s-2.2 4.5-6 4.5S1 6 1 6z" /><circle cx="7" cy="6" r="1.8" /></svg>
+        Woop
+      </button>
+    {/if}
     <FontStepper {font} label="code" />
 
   </div>
@@ -1137,13 +1170,24 @@
       </button>
       {#if nodeCandidate && "outside" in nodeCandidate}
         <button class="mknode" disabled title="A reference to lines lives inside a function, so it can follow the code">
-          {nodeCandidate.outside} — not a node
+          {nodeCandidate.outside} — not a reference
         </button>
       {:else if nodeCandidate}
         {@const c = nodeCandidate}
-        <button class="mknode" onclick={() => onnode?.(c.ref)} title="Add {c.ref} to the diagram">
-          Create new node <span class="what">{c.label}</span>
-        </button>
+        {#if gloomOpen}
+          <button class="mknode" onclick={() => addToGloom(c.ref)} title="Add {c.ref} to “{gloomOpen.title}”">
+            {added ? "Added ✓" : `Add to “${short(gloomOpen.title)}”`}
+          </button>
+          <button class="mknode quiet" onclick={() => ongloom?.(c.ref, "text")} title="A new text gloom, starting with {c.label}">Write</button>
+          <button class="mknode quiet" onclick={() => ongloom?.(c.ref, "diagram")} title="A new diagram, starting with {c.label}">Draw</button>
+        {:else}
+          <button class="mknode" onclick={() => ongloom?.(c.ref, "text")} title="A new text gloom, starting with {c.label}">
+            Write about this
+          </button>
+          <button class="mknode" onclick={() => ongloom?.(c.ref, "diagram")} title="A new diagram, starting with {c.label}">
+            Draw this
+          </button>
+        {/if}
       {/if}
       </div>
     {/if}
@@ -1977,10 +2021,42 @@
   .mknode:hover:not(:disabled) {
     background: color-mix(in srgb, var(--accent) 85%, var(--fg));
   }
-  .mknode .what {
-    font-family: var(--mono);
-    font-weight: 400;
-    opacity: 0.85;
+  .mknode.quiet {
+    background: var(--bg-raised);
+    color: var(--fg-dim);
+    border-color: var(--line);
+    font-weight: 500;
+  }
+  .mknode.quiet:hover {
+    background: var(--bg-inset);
+    color: var(--fg);
+  }
+  .woopbtn {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin-right: 6px;
+    font-family: var(--display);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    padding: 2px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    color: var(--read);
+    background: transparent;
+    border: 1px solid color-mix(in srgb, var(--read) 45%, var(--line));
+  }
+  .woopbtn svg {
+    width: 13px;
+    height: 11px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.3;
+  }
+  .woopbtn:hover {
+    background: color-mix(in srgb, var(--read) 10%, transparent);
   }
   .mknode:disabled {
     background: var(--bg-raised);

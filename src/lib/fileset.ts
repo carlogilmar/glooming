@@ -215,3 +215,16 @@ export function inModule(
 }
 
 export type { Outline };
+
+/**
+ * Where a codebase nobody has explained yet should open: its `Application`
+ * module — where the app boots, what it starts — else the shallowest module
+ * outside the tests. Null for an index with nothing in it.
+ */
+export function entryPoint(index: IndexedModule[]): string | null {
+  const real = index.filter((m) => !m.test);
+  const app = real.find((m) => /(^|\.)Application$/.test(m.module));
+  if (app) return app.path;
+  const depth = (m: IndexedModule) => m.module.split(".").length * 1000 + m.rel.split("/").length;
+  return [...real].sort((a, b) => depth(a) - depth(b))[0]?.path ?? null;
+}

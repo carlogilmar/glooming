@@ -187,36 +187,34 @@
    * use the two halves were each too short to do their job, and the grip was one
    * more thing to manage. Two names made the choice clearer than a seam did: the
    * **Woop** is what the code shows you, the **Gloom** is what you make of it,
-   * and you are in one or the other. ⌘1 switches between them.
+   * and you are in one or the other.
    *
-   * Remembered per gloom, because what you were doing in one — reading its
-   * Woop, writing its Gloom — is where you want to be when you come back.
-   * Exploring with no gloom open there is only a Woop.
+   * Then the Woop became the FILE's (`mockup/flow.html`): every file has one,
+   * shown by default, and with no gloom open it simply is this pane. With a
+   * gloom open the gloom is the pane, and the file's Woop — asked for by the
+   * code pane's Woop button or ⌘2 — is laid over it as a SHEET, the gloom's
+   * edge left showing at the right as the way back (⌘3 and esc too). Swapping
+   * the pane outright left the way back up in the band, far from where your
+   * eyes were; a `Woop | Gloom` switch here made two peers of things that are
+   * not — one is what the code shows, the other what you made of it.
+   *
+   * Not remembered per gloom any more: a gloom opens as itself, and a sheet you
+   * left over it last week would be a surprise, not a place.
    */
   type Side = "woop" | "gloom";
   let side = $state<Side>("gloom");
-  const sideKey = $derived(docId ? `gloomSide:${docId}` : "");
+  // A different gloom opens as itself, never under a sheet.
   $effect(() => {
-    const key = sideKey;
-    if (!key) return;
-    try {
-      side = localStorage.getItem(key) === "woop" ? "woop" : "gloom";
-    } catch {
-      /* no storage — the default */
-    }
+    docId;
+    side = "gloom";
   });
 
-  /** Show one side. Exported: the shell owns ⌘1 (via `flip`), and Edit and read mode land on the Gloom. */
+  /** Show one side. Exported: the shell owns ⌘2 / ⌘3, and Edit and read mode land on the Gloom. */
   export function show(to: Side) {
     if (!gloom) return;
     // Read mode walks the note; looking at the Woop is leaving it.
     if (to === "woop" && reading) toggleReading();
     side = to;
-    try {
-      if (sideKey) localStorage.setItem(sideKey, to);
-    } catch {
-      /* not worth interrupting for */
-    }
   }
 
   export function flip() {
@@ -237,9 +235,14 @@
   // Only for modules: a config or a test suite is a directory, not a narrative.
   let reading = $state(false);
 
-  /** Explore stands down while you write or read — neither is navigating. */
-  const showExplore = $derived(!!explore && !reading && (!gloom || side === "woop"));
-  const showNote = $derived(gloom && (side === "gloom" || reading));
+  /** With no gloom, the Woop IS the pane. */
+  const showExplore = $derived(!!explore && !reading && !gloom);
+  /** An open gloom is always rendered — under the sheet too, so a diagram keeps
+   *  its canvas mounted and a node can be added while the Woop is up. */
+  const showNote = $derived(gloom);
+  /** The file's Woop, laid over the open gloom. */
+  const sheet = $derived(gloom && side === "woop" && !reading && !!explore);
+  const fileName = $derived(current ? current.split("/").pop() : "");
   /** Paragraphs carrying a reference, in prose order — the steps. */
   let steps = $state<HTMLElement[]>([]);
   /** Every reference the reading walks, in document order. */
@@ -570,7 +573,9 @@
    * other holds a stale selection is the two-mechanisms bug in miniature.
    */
   function reachHosts(): HTMLElement[] {
-    return [...(body?.querySelectorAll<HTMLElement>(".lgtm-deps") ?? [])];
+    // The whole pane, not the note: the Woop's diagram sits outside the note,
+    // and over a gloom it sits in the sheet.
+    return [...(pane?.querySelectorAll<HTMLElement>(".lgtm-deps") ?? [])];
   }
 
   function clearReach(host: HTMLElement) {
@@ -1065,16 +1070,18 @@
     return reading;
   }
 
-  export function toggleEdit() {
-    if (canvas) return;
+  /** Returns whether the editor is open afterwards — the shell's key hint says so. */
+  export function toggleEdit(): boolean {
+    if (canvas) return false;
     if (editing) {
       editing = false;
-      return;
+      return false;
     }
     // Scroll-driven state while typing is chaos, so entering edit leaves read.
     editing = true;
     show("gloom");
     if (reading) toggleReading();
+    return true;
   }
 
   function toggleReading() {
@@ -1324,27 +1331,11 @@
        With no gloom open it is an empty strip, kept so this pane's content
        starts level with the code pane's. -->
   <div class="panehead">
-    {#if gloom}
-      <div class="sides" role="tablist" aria-label="What this pane shows">
-        <button
-          role="tab"
-          aria-selected={side === "woop" && !reading}
-          class:on={side === "woop" && !reading}
-          onclick={() => show("woop")}
-          title="Woop — what the code shows you (⌘1 switches)"
-        >
-          Woop
-        </button>
-        <button
-          role="tab"
-          aria-selected={side === "gloom" || reading}
-          class:on={side === "gloom" || reading}
-          onclick={() => show("gloom")}
-          title="Gloom — what you make of it (⌘1 switches)"
-        >
-          Gloom
-        </button>
-      </div>
+    {#if !gloom}
+      <!-- No switch: with no gloom open the Woop is the whole pane, and its
+           header says whose Woop it is. -->
+      <span class="wword">Woop</span>
+      {#if fileName}<span class="wfile">{fileName}</span>{/if}
     {/if}
     {#if showNote && canvas}
       {#if dirty}<span class="dot" title="unsaved"></span>{/if}
@@ -1375,9 +1366,6 @@
            on both sides of the window. -->
       <FontStepper {font} label="text" />
     {/if}
-    <!-- On the Woop the header is the switch and nothing else. It used to add
-         "of PipelineSelector · live from disk" — the module's name is already on
-         the code pane beside it, and "live" is true of everything here. -->
   </div>
 
   <!-- Two regions, one shown at a time. `body` — what read mode measures and
@@ -1465,6 +1453,38 @@
     {/if}
     </div>
   </div>
+
+  {#if sheet}
+    <!-- The gloom's edge, showing past the sheet: its own paper and ink, not a
+         tinted bar — it IS the gloom, underneath, and the way back to it. -->
+    <button class="edge" onclick={() => show("gloom")} title="Back to your gloom (esc · ⌘3)">
+      <svg viewBox="0 0 16 12" aria-hidden="true">
+        {#if canvas}
+          <rect x="5" y=".75" width="6" height="3.5" rx="1" /><rect x=".75" y="7.75" width="6" height="3.5" rx="1" />
+          <rect x="9.25" y="7.75" width="6" height="3.5" rx="1" /><path d="M8 4.25 L3.75 7.75 M8 4.25 L12.25 7.75" />
+        {:else}
+          <path d="M1 1.5h12M1 5.5h9M1 9.5h11" />
+        {/if}
+      </svg>
+      <span>{title || "Your gloom"}</span>
+    </button>
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="sheet"
+      onmousemove={onMove}
+      onmouseleave={() => {
+        for (const reach of reachHosts()) litReach(reach, null);
+      }}
+    >
+      <div class="sheethead">
+        <span class="wword">Woop</span>
+        {#if fileName}<span class="wfile">{fileName}</span>{/if}
+      </div>
+      <div class="exploreregion">
+        {@render explore?.()}
+      </div>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -1665,49 +1685,6 @@
     overscroll-behavior: contain;
     background: color-mix(in srgb, var(--read) 9%, var(--doc-bg));
   }
-  /* Woop | Gloom. Not uppercase like the rest of the header: these are two
-     names, and the names are the point. The active one takes the side's own
-     colour — the Woop's warm navigation tint, the Gloom's teal — so the
-     switch says which of the two you are in before you read the word. */
-  .sides {
-    flex: none;
-    display: flex;
-    border: 1px solid var(--doc-line);
-    border-radius: 6px;
-    overflow: hidden;
-    background: var(--doc-bg);
-    text-transform: none;
-    letter-spacing: 0;
-  }
-  .sides button {
-    font: inherit;
-    font-family: var(--serif);
-    font-size: 12.5px;
-    color: var(--fg-dim);
-    background: transparent;
-    border: 0;
-    padding: 2px 11px;
-    cursor: pointer;
-  }
-  .sides button + button {
-    border-left: 1px solid var(--doc-line);
-  }
-  .sides button:hover {
-    color: var(--fg);
-  }
-  /* The hue pulled 20% toward the ink: the pure tokens on their own tint were
-     3.9:1 and 4.3:1 on light paper — under 4.5 for 12px text. Mixed, they are
-     5.6 and 5.9 light, 7.8 and 9.3 dark. */
-  .sides button:first-child.on {
-    color: color-mix(in srgb, var(--read) 80%, var(--fg));
-    background: color-mix(in srgb, var(--read) 10%, var(--doc-bg));
-    font-weight: 600;
-  }
-  .sides button:last-child.on {
-    color: color-mix(in srgb, var(--gloom-deep) 80%, var(--fg));
-    background: color-mix(in srgb, var(--gloom-deep) 10%, var(--doc-bg));
-    font-weight: 600;
-  }
   .noteregion {
     flex: 1;
     min-height: 0;
@@ -1724,6 +1701,119 @@
     display: none;
   }
   /* A diagram's canvas takes the whole region the note would have. */
+  /* The Woop's name in the header, as the band's wordmark is set. */
+  .wword {
+    font-family: var(--display);
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.24em;
+    margin-right: -0.24em;
+    text-transform: uppercase;
+    color: var(--read);
+  }
+  .wfile {
+    margin-left: 8px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--fg-dim);
+  }
+
+  /* The file's Woop over an open gloom: a sheet laid from the code's side,
+     settling short of the gloom's edge. */
+  .sheet {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    right: 34px;
+    z-index: 20;
+    display: flex;
+    flex-direction: column;
+    background: color-mix(in srgb, var(--read) 9%, var(--doc-bg));
+    border-right: 1px solid var(--line);
+    box-shadow: 8px 0 22px rgba(16, 24, 40, 0.14);
+    animation: sheetIn var(--wipe) var(--ease-drawer);
+    transition: transform 0.26s var(--ease-drawer);
+  }
+  .sheethead {
+    flex: none;
+    height: 32px;
+    display: flex;
+    align-items: center;
+    padding: 0 12px;
+    background: var(--doc-raised);
+    border-bottom: 1px solid var(--doc-line);
+  }
+  .sheet .exploreregion {
+    flex: 1;
+  }
+  @keyframes sheetIn {
+    from {
+      transform: translateX(-28px);
+      opacity: 0;
+    }
+  }
+  @keyframes sheetFade {
+    from {
+      opacity: 0;
+    }
+  }
+  /* Hovering the edge pulls the sheet back a little — a preview of going back. */
+  .pane:has(.edge:hover) .sheet {
+    transform: translateX(-22px);
+  }
+  .edge {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    width: 56px;
+    z-index: 19;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 8px;
+    padding: 12px 10px 12px 0;
+    border: 0;
+    background: var(--doc-bg);
+    color: var(--fg-dim);
+    cursor: pointer;
+    transition: color 0.15s ease;
+  }
+  .edge:hover {
+    color: var(--doc-fg);
+  }
+  .edge svg {
+    flex: none;
+    width: 14px;
+    height: 11px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.3;
+    opacity: 0.7;
+  }
+  .edge span {
+    writing-mode: vertical-rl;
+    font-family: var(--serif);
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-height: 70%;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    /* The sheet still arrives — as a fade — and never moves. */
+    .sheet {
+      animation: sheetFade var(--fast) ease;
+      transition: none;
+    }
+    .pane:has(.edge:hover) .sheet {
+      transform: none;
+    }
+    .edge {
+      transition: none;
+    }
+  }
   .canvasregion {
     flex: 1;
     min-height: 0;

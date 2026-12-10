@@ -14,9 +14,11 @@
   import FilePalette from "$lib/components/FilePalette.svelte";
   import ExploreSections from "$lib/components/ExploreSections.svelte";
   import DiagramCanvas from "$lib/components/diagram/DiagramCanvas.svelte";
+  import KeyHint from "$lib/components/KeyHint.svelte";
+  import { keyhint } from "$lib/stores/keyhint.svelte";
   import Sky from "$lib/components/Sky.svelte";
   import FileIcon, { iconFor } from "$lib/components/FileIcon.svelte";
-  import { byPath, knownModules, moduleLabels, namedPaths } from "$lib/fileset";
+  import { byPath, entryPoint, knownModules, moduleLabels, namedPaths } from "$lib/fileset";
   import { fileTree, mentionedIn, reveal } from "$lib/filetree";
   import { displaySig, locate } from "$lib/select";
   import { theme } from "$lib/stores/theme.svelte";
@@ -24,7 +26,7 @@
   import * as ipc from "$lib/ipc";
   import type { Doc, Hub as HubData, IndexedModule, Range, ReadingFile } from "$lib/ipc";
   import { pathsToCheck } from "$lib/hub";
-  import { proseOf } from "$lib/diagram";
+  import { proseOf, serializeDiagram } from "$lib/diagram";
 
   /**
    * The project is what you explore; a gloom is an optional note inside it.
@@ -551,8 +553,10 @@
   }
 
   /**
-   * Nothing written in this project yet. There is no Hub then — an empty table of
-   * contents is not a place — and `+ New Gloom` is the one thing the band offers.
+   * Nothing written in this project yet. It does not LAND on the Hub — it opens
+   * on its entry point with that file's Woop (`enterProject`) — but the Hub is
+   * there to go to, saying how a gloom starts: `+ New Gloom` lives in it now,
+   * and the band holds only places.
    */
   const noGlooms = $derived(!!project && hubData.glooms.length === 0);
 
@@ -561,7 +565,7 @@
    * it. Opening a gloom or a file from anywhere steps it aside; esc returns to
    * whatever was open, which is still there — the gloom, the file, the trail.
    */
-  const hubFull = $derived(!!project && !noGlooms && (hubPage || (!doc && !currentPath)));
+  const hubFull = $derived(!!project && (hubPage || (!doc && !currentPath && !noGlooms)));
   /** There is work behind the Hub to go back to. */
   const hubOverWork = $derived(hubFull && (!!doc || !!currentPath));
 
@@ -576,7 +580,7 @@
   );
 
   function toggleHub() {
-    if (!project || noGlooms) return;
+    if (!project) return;
     if (hubFull) {
       // Back to the work, if there is any; with nothing open the Hub is the page.
       hubPage = false;
@@ -646,6 +650,12 @@
       hubData = hub;
       liveBranch = branch;
       project = p;
+      // Nobody has explained this codebase yet: start where it starts, with that
+      // file's Woop — the Application module, or the shallowest module there is.
+      if (!hub.glooms.length) {
+        const entry = entryPoint(idx);
+        if (entry) await openPath(entry);
+      }
     } catch (e) {
       error = clean(e);
     }
@@ -698,20 +708,93 @@
    * sentence and skipping it costs one key. The code pane stays where you were:
    * a gloom usually starts *because* of what you are looking at.
    */
-  /** ⌘N, `+ New Gloom`, the Hub's new: ask for the name first. */
+  /** ⌘N and the Hub's new: ask for the name first. */
   function newGloom() {
-    if (project) askingName = true;
+    if (project) {
+      seed = null;
+      askingName = true;
+    }
+  }
+
+  /**
+   * Started from a selection in the code: *Write about this* / *Draw this* pick
+   * the type, and the reference is the gloom's first; *Add to …* puts it in the
+   * open one. A gloom grows out of reading, so the way in is where you read.
+   */
+  let seed = $state<{ ref: string; label: string; kind: ipc.GloomKind } | null>(null);
+  async function gloomFromCode(ref: string, act: "add" | "text" | "diagram") {
+    if (act !== "add") {
+      seed = { ref, label: labelOf(ref), kind: act };
+      askingName = true;
+      return;
+    }
+    if (!doc) return;
+    if (doc.kind === "diagram") {
+      // The canvas stays mounted under the Woop's sheet, so this lands either way.
+      canvasRef?.addRef(ref);
+    } else {
+      markdown = withRef(markdown, ref);
+    }
+  }
+
+  /** `MyApp.Billing.charge/2:3` → `Billing.charge/2:3`, by the module's shown label. */
+  function labelOf(ref: string): string {
+    const mod = known.filter((m) => ref === m || ref.startsWith(m + ".")).sort((a, b) => b.length - a.length)[0];
+    if (!mod) return ref;
+    return (labels.get(mod) ?? mod) + ref.slice(mod.length);
+  }
+
+  /** A reference added to a text gloom: a new line of its list, or its first. */
+  function withRef(md: string, ref: string): string {
+    const line = "- `" + ref + "`";
+    const t = md.trimEnd();
+    // Still the invitation: the reference replaces it.
+    if (!t || /^_[^\n]*_$/.test(t)) return line + "\n";
+    return t + (/\n- [^\n]*$|^- [^\n]*$/.test(t) ? "\n" : "\n\n") + line + "\n";
+  }
+
+  /** The open gloom, not under the Woop's sheet — ⌘3, its tab, esc, its edge. */
+  async function showGloom() {
+    if (!doc) return;
+    if (hubPage) {
+      hubPage = false;
+      await tick();
+    }
+    docPane?.show("gloom");
+  }
+
+  /** This file's Woop — ⌘2, the code pane's Woop button. Over a gloom, a sheet. */
+  async function showWoop() {
+    if (hubPage) {
+      hubPage = false;
+      await tick();
+    }
+    if (doc) docPane?.show("woop");
   }
 
   /** Create it, named. The backend refuses an empty name as well. */
   async function createGloom(title: string, kind: ipc.GloomKind = "text") {
     if (!project) return;
+    const from = seed;
     try {
       await closeGloom();
-      const d = await ipc.createDoc(project.id, title, kind);
+      let d = await ipc.createDoc(project.id, title, kind);
+      // Started from a selection: the reference is its first content. Put in
+      // before the canvas or the note mounts, and saved on the usual beat.
+      if (from && kind === "diagram") {
+        const json = serializeDiagram({ nodes: [{ id: "n1", kind: "ref", ref: from.ref, x: 0, y: 0 }], edges: [] });
+        d = { ...d, diagram: json };
+      }
       askingName = false;
+      seed = null;
       hubPage = false;
       adoptDoc(d);
+      if (from && kind === "diagram") {
+        dirty = true;
+        scheduleSave();
+      } else if (from) {
+        markdown = withRef(markdown, from.ref);
+      }
       await loadGlooms();
     } catch (e) {
       error = clean(e);
@@ -778,18 +861,6 @@
 
   /** The open diagram's canvas, for *Create new node* in the code pane. */
   let canvasRef = $state<ReturnType<typeof DiagramCanvas> | null>(null);
-
-  /**
-   * *Create new node*: what is selected in the code goes on the canvas. The
-   * canvas is mounted only on the Gloom side, so the pane is brought there
-   * first — the node appearing is the confirmation, and it has to be visible.
-   */
-  async function nodeFromCode(ref: string) {
-    if (hubPage) hubPage = false;
-    docPane?.show("gloom");
-    await tick();
-    canvasRef?.addRef(ref);
-  }
 
   /** The canvas changed: keep it, and save it on the usual beat. */
   function onDiagram(json: string) {
@@ -919,13 +990,17 @@
    * is not mounted under the Hub, so `⌘E` there used to do nothing at all; now it
    * goes back to the gloom and opens its editor, which is what it means.
    */
-  async function onPane(act: () => void) {
+  async function onPane<T>(act: () => T): Promise<T> {
     if (hubOverWork) {
       hubPage = false;
       await tick();
     }
-    act();
+    return act();
   }
+
+  /** What a shortcut did, for a moment under the band — see `keyhint`. */
+  const hint = (keys: string[], label: string, muted = false) => keyhint.show(keys, label, muted);
+  const shortTitle = (t: string) => (t.length > 40 ? t.slice(0, 39) + "…" : t);
 
   function onKeydown(e: KeyboardEvent) {
     const meta = e.metaKey || e.ctrlKey;
@@ -941,6 +1016,9 @@
       else if (showPalette) showPalette = false;
       else if (showFiles) showFiles = false;
       else if (hubOverWork) hubPage = false;
+      // The Woop laid over a gloom: esc is the way back to the gloom, before it
+      // is the way out of a selection.
+      else if (doc && paneSide === "woop" && !readingNow) docPane?.show("gloom");
       // Read mode is a mode, and every mode needs an escape that does not depend
       // on finding the button that started it.
       else if (readingNow) docPane?.toggleRead();
@@ -973,18 +1051,51 @@
     // compared LOWERCASED — `⇧O` arrives as "O".
     if (meta && (key === "o" || key === "t")) {
       e.preventDefault();
-      if (key === "o" && e.shiftKey) pickFile();
-      else showFiles = !showFiles;
+      if (key === "o" && e.shiftKey) {
+        pickFile();
+        hint(["⌘", "⇧", "O"], "Open a file from disk");
+      } else {
+        showFiles = !showFiles;
+        hint(["⌘", key.toUpperCase()], showFiles ? "Find a file" : "Find closed");
+      }
       return;
     }
     if (meta && key === "s") {
       e.preventDefault();
+      const had = dirty;
       save();
+      hint(["⌘", "S"], doc ? (had ? "Saved" : "Already saved") : "Nothing to save", !doc || !had);
       return;
     }
-    if (meta && key === "k") {
+    // The three places, by number, widest first: ⌘1 every gloom (the Hub), ⌘2
+    // this file's Woop, ⌘3 the gloom you are writing. `e.code` as well as
+    // `e.key`, so a layout whose digits are shifted still works. ⌘K stays as
+    // the Hub's old key — muscle memory costs nothing to keep.
+    const digit = !e.shiftKey && meta ? (/^Digit([123])$/.exec(e.code)?.[1] ?? (/^[123]$/.test(e.key) ? e.key : null)) : null;
+    if (digit === "1" || (meta && key === "k")) {
       e.preventDefault();
       toggleHub();
+      const k = digit === "1" ? "1" : "K";
+      if (hubFull) hint(["⌘", k], "Hub");
+      else hint(["⌘", k], doc ? "Back to your gloom" : "Back to the code");
+      return;
+    }
+    if (digit === "2") {
+      e.preventDefault();
+      if (!currentPath) hint(["⌘", "2"], "No file open — pick one to Woop it", true);
+      else {
+        void showWoop();
+        hint(["⌘", "2"], `Woop · ${currentPath.split("/").pop()}`);
+      }
+      return;
+    }
+    if (digit === "3") {
+      e.preventDefault();
+      if (!doc) hint(["⌘", "3"], "No gloom open", true);
+      else {
+        void showGloom();
+        hint(["⌘", "3"], shortTitle(doc.title || "Your gloom"));
+      }
       return;
     }
     // The file tree: Cmd+B, the sidebar toggle of VS Code, Zed and Sublime, so the
@@ -993,52 +1104,61 @@
     if (meta && key === "b" && !e.shiftKey) {
       e.preventDefault();
       toggleSide();
+      hint(["⌘", "B"], side ? "Files" : "Files hidden");
       return;
     }
     // The trail. `[` and `]` alone are CodePane's function motions, so these
     // take the modifier.
     if (meta && e.key === "[") {
       e.preventDefault();
-      void goBack();
+      if (back.length) {
+        void goBack();
+        hint(["⌘", "["], "Back");
+      } else hint(["⌘", "["], "Nothing back on the trail", true);
       return;
     }
     if (meta && e.key === "]") {
       e.preventDefault();
-      void goForward();
+      if (fwd.length) {
+        void goForward();
+        hint(["⌘", "]"], "Forward");
+      } else hint(["⌘", "]"], "Nothing forward on the trail", true);
       return;
     }
     // ⌘R would reload the webview in a dev build, so it is prevented first.
     if (meta && key === "r") {
       e.preventDefault();
-      void onPane(() => docPane?.toggleRead());
-      return;
-    }
-    // Woop and Gloom: ⌘1 switches between them — two sides, and the switch on
-    // screen always says which one you are on, so one key does it. ⌘2 (the Gloom)
-    // and ⌘J (a flip that duplicated this) are gone. From the Hub it goes back to
-    // the gloom on the side you left it rather than flipping too: you cannot see
-    // the pane from the Hub, so a flip there would land somewhere unpredictable.
-    // `e.code` as well as `e.key`, so a layout whose 1 is shifted still works.
-    if (meta && !e.shiftKey && (e.key === "1" || e.code === "Digit1") && doc) {
-      e.preventDefault();
-      if (hubOverWork) hubPage = false;
-      else docPane?.flip();
+      const was = readingNow;
+      if (!doc) hint(["⌘", "R"], "No gloom open to read", true);
+      else if (isDiagram) hint(["⌘", "R"], "A diagram is explored, not walked", true);
+      else
+        void onPane(() => docPane?.toggleRead()).then((on) => {
+          if (on) hint(["⌘", "R"], "Reading");
+          else if (was) hint(["⌘", "R"], "Reading off");
+          else hint(["⌘", "R"], "Nothing to walk yet — name some code", true);
+        });
       return;
     }
     // A new gloom, from anywhere in a project — the Hub included.
     if (meta && key === "n" && !e.shiftKey) {
       e.preventDefault();
       newGloom();
+      hint(["⌘", "N"], "New gloom");
       return;
     }
     if (meta && key === "e") {
       e.preventDefault();
-      void onPane(() => docPane?.toggleEdit());
+      if (!doc) hint(["⌘", "E"], "No gloom open", true);
+      else if (isDiagram) hint(["⌘", "E"], "A diagram is edited on its canvas", true);
+      else void onPane(() => docPane?.toggleEdit()).then((on) => hint(["⌘", "E"], on ? "Editing" : "Preview"));
       return;
     }
     if (meta && key === "p") {
       e.preventDefault();
-      if (outline?.modules?.[0]?.functions.length) showPalette = !showPalette;
+      if (outline?.modules?.[0]?.functions.length) {
+        showPalette = !showPalette;
+        hint(["⌘", "P"], showPalette ? "Jump to a function" : "Functions closed");
+      } else hint(["⌘", "P"], "No functions in this file", true);
       return;
     }
     // Everything else that moves around the code — j/k, [ ], gg, G and the rest —
@@ -1328,30 +1448,38 @@
           class="gloombar"
           class:arriving={!!doc}
         >
-          <!-- The ways around the knowledge base come first, where the band starts:
-               they are the same whatever gloom you are in, so they get a fixed
-               place rather than drifting after a name of any length. There is no
-               `close ×` any more — the Hub is how you move between glooms. -->
-          {#if !noGlooms}
-            <button
-              class="gpick"
-              class:on={hubFull}
-              onclick={toggleHub}
-              title="This project's glooms, as a table of contents (⌘K)"
-            >
-              ⌂ Hub <kbd>⌘K</kbd>
-            </button>
-          {/if}
-          <!-- With no glooms yet it pulses: the Woop is free to browse, and this is
-               the one step from looking at code to writing down what it does. -->
+          <!-- The band holds what is not about one file: every gloom (the Hub),
+               and the gloom you have open. The file's Woop is the file's — its
+               button is on the code pane. `+ New Gloom` moved into the Hub, beside
+               the list it adds to, and starting from a selection is the fast way. -->
           <button
-            class="gnew"
-            class:first={noGlooms}
-            onclick={newGloom}
-            title="Start a gloom — a note on what you are working out (⌘N)"
+            class="gtab"
+            class:on={hubFull}
+            onclick={toggleHub}
+            title="Every gloom in this project (⌘1)"
           >
-            + New Gloom
+            <span class="tw">Hub</span>
+            <kbd>⌘1</kbd>
           </button>
+          {#if doc}
+            <span class="gtabdoc" class:on={!hubFull && !(paneSide === "woop" && !readingNow)}>
+              <button class="gtabopen" onclick={showGloom} title="{doc.title || 'Your gloom'} (⌘3)">
+                <svg viewBox="0 0 16 12" aria-hidden="true">
+                  {#if isDiagram}
+                    <rect x="5" y=".75" width="6" height="3.5" rx="1" /><rect x=".75" y="7.75" width="6" height="3.5" rx="1" />
+                    <rect x="9.25" y="7.75" width="6" height="3.5" rx="1" /><path d="M8 4.25 L3.75 7.75 M8 4.25 L12.25 7.75" />
+                  {:else}
+                    <path d="M1 1.5h12M1 5.5h9M1 9.5h11" />
+                  {/if}
+                </svg>
+                <span class="tn">{doc.title || "Unnamed gloom"}</span>
+                <kbd>⌘3</kbd>
+              </button>
+              <!-- Closing is a place now: with the Woop the file's own, closing a
+                   gloom leaves you Wooping, which is somewhere worth going. -->
+              <button class="gtabx" onclick={() => void closeGloom()} title="Close this gloom">×</button>
+            </span>
+          {/if}
 
           <span class="spacer"></span>
 
@@ -1362,6 +1490,8 @@
     </div>
 
     <div class="work">
+      <!-- What the last shortcut did — see `keyhint`. -->
+      <KeyHint />
       {#if side && !readingNow}
         <!-- Where you go: the codebase itself. Its glooms are in the band. -->
         <aside class="side" style:flex-basis="{sideW}px">
@@ -1473,7 +1603,9 @@
                   onback={goBack}
                   onforward={goForward}
                   keysEnabled={!showFiles && !showPalette && !showHelp && !askingName}
-                  onnode={isDiagram ? nodeFromCode : undefined}
+                  ongloom={gloomFromCode}
+                  gloomOpen={doc ? { title: doc.title || "your gloom", kind: doc.kind } : null}
+                  onwoop={doc && !hubFull && paneSide === "gloom" && !readingNow ? showWoop : undefined}
                 />
               {/key}
             {:else}
@@ -1537,7 +1669,7 @@
       {/if}
       <span class="spacer"></span>
       <span class="keys">
-        <kbd>⌘K</kbd> hub · <kbd>⌘B</kbd> files · <kbd>⌘N</kbd> new · <kbd>⌘1</kbd> woop/gloom ·
+        <kbd>⌘1</kbd> hub · <kbd>⌘2</kbd> woop · <kbd>⌘3</kbd> gloom · <kbd>⌘B</kbd> files ·
         <kbd>⌘E</kbd> edit · <kbd>⌘R</kbd> reading · <kbd>?</kbd> shortcuts
       </span>
       {#if doc}
@@ -1583,7 +1715,14 @@
     <HelpModal onclose={() => (showHelp = false)} />
   {/if}
   {#if askingName}
-    <NewGloomModal oncreate={createGloom} onclose={() => (askingName = false)} />
+    <NewGloomModal
+      {seed}
+      oncreate={createGloom}
+      onclose={() => {
+        askingName = false;
+        seed = null;
+      }}
+    />
   {/if}
 
 </div>
@@ -2556,10 +2695,95 @@
     font-size: 10px;
     opacity: 0.8;
   }
-  /* The Hub, filled in the band's own bright teal: the one way around the
-     knowledge base, so it is the strongest thing on the line. Ink on teal, 7.4:1
-     light and 11.1:1 dark. */
-  .gpick,
+  /* The band's places, as tabs: the Hub, and the gloom you have open. The one
+     you are in is filled in the band's own teal (ink on teal, 7.4:1 / 11.1:1). */
+  .gtab,
+  .gtabdoc {
+    flex: none;
+    display: flex;
+    align-items: center;
+    height: 28px;
+    border-radius: 7px;
+    color: var(--gloom-dim);
+    border: 1px solid transparent;
+  }
+  .gtab {
+    gap: 6px;
+    padding: 0 12px;
+    font: inherit;
+    background: transparent;
+    cursor: pointer;
+  }
+  .gtab .tw {
+    font-family: var(--display);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+  }
+  .gtab:hover,
+  .gtabdoc:hover {
+    color: var(--gloom-ink);
+    background: color-mix(in srgb, var(--gloom-ink) 6%, transparent);
+  }
+  .gtab.on,
+  .gtabdoc.on {
+    color: var(--gloom-bg);
+    background: var(--gloom);
+  }
+  .gtabdoc {
+    max-width: 340px;
+    min-width: 0;
+  }
+  .gtabopen,
+  .gtabx {
+    font: inherit;
+    color: inherit;
+    background: transparent;
+    border: 0;
+    cursor: pointer;
+  }
+  .gtabopen {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    height: 100%;
+    padding: 0 4px 0 12px;
+  }
+  .gtabopen svg {
+    flex: none;
+    width: 14px;
+    height: 11px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.3;
+  }
+  .gtabopen .tn {
+    font-family: var(--serif);
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .gtabx {
+    padding: 0 9px 0 4px;
+    height: 100%;
+    opacity: 0.6;
+  }
+  .gtabx:hover {
+    opacity: 1;
+  }
+  .gtab kbd,
+  .gtabopen kbd {
+    font-family: var(--mono);
+    font-size: 9.5px;
+    font-weight: 400;
+    color: inherit;
+    opacity: 0.6;
+  }
+  /* `+ New Gloom` left the band for the Hub; it is still offered on an empty
+     Woop, in its own hue. */
   .gnew {
     flex: none;
     font: inherit;
@@ -2569,24 +2793,6 @@
     padding: 3px 10px;
     cursor: pointer;
     white-space: nowrap;
-  }
-  .gpick {
-    color: var(--gloom-bg);
-    background: var(--gloom);
-    border: 1px solid var(--gloom);
-  }
-  .gpick:hover {
-    filter: brightness(1.08);
-  }
-  /* Already on the Hub: the button stays, hollowed, so it reads as "you are here"
-     and a click goes back to what you had open. */
-  .gpick.on {
-    color: var(--gloom);
-    background: transparent;
-  }
-  /* New, in its own hue — a tint rather than a fill, so it sits one step below
-     the Hub. */
-  .gnew {
     color: var(--gloom-new);
     background: color-mix(in srgb, var(--gloom-new) 14%, transparent);
     border: 1px solid color-mix(in srgb, var(--gloom-new) 45%, transparent);
@@ -2594,57 +2800,9 @@
   .gnew:hover {
     background: color-mix(in srgb, var(--gloom-new) 24%, transparent);
   }
-  /* The project's first gloom: a ring leaves the button and fades, at the focus
-     pulse's beat. Ambient, which the budget otherwise refuses — but it lasts only
-     until the first gloom exists, and it is the one thing a newcomer has to find.
-     A pseudo-element scaled by transform, so it is composited and the band's
-     clip (it has to clip for its sweep) keeps it inside the strip. */
-  .gnew.first {
-    position: relative;
-    color: var(--gloom-bg);
-    background: var(--gloom-new);
-  }
-  .gnew.first::after {
-    content: "";
-    position: absolute;
-    inset: -1px;
-    border-radius: inherit;
-    border: 1.5px solid var(--gloom-new);
-    pointer-events: none;
-    animation: firstGloom var(--slow) var(--ease-out) infinite;
-  }
-  @keyframes firstGloom {
-    from {
-      transform: scale(1);
-      opacity: 0.8;
-    }
-    70%,
-    to {
-      transform: scale(1.14, 1.5);
-      opacity: 0;
-    }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    /* The ring holds still, close to the button: still says "here". */
-    .gnew.first::after {
-      animation: none;
-      transform: scale(1.06, 1.3);
-      opacity: 0.5;
-    }
-  }
   .bandwrap {
     position: relative;
     flex: none;
-  }
-  .gpick kbd {
-    margin-left: 4px;
-    font-family: var(--mono);
-    font-size: 9.5px;
-    font-weight: 400;
-    /* Whatever the button's ink is, a step quieter — it is teal-on-ink when
-       hollow and ink-on-teal when filled, and one fixed grey fails one of them. */
-    color: inherit;
-    opacity: 0.7;
   }
 
   /* The sidebar's edge is its resize handle: a hairline that lights when you
@@ -2711,6 +2869,8 @@
     flex: 1;
     min-height: 0;
     display: flex;
+    /* The key hint is placed against it, just under the band. */
+    position: relative;
   }
   /* Narrow on purpose: the code pane is the reason the tool exists, and three
      columns on a laptop squeeze it. ⌘B takes this away entirely. */
