@@ -382,19 +382,29 @@ opening sweep.
 there is no Woop | Gloom switch; the band's wordmark says WOOP, which is why the
 Woop carries no *Start a gloom* bar.
 
-**A project with no glooms opens on its entry point.** It does not land on the
-Hub — an empty table of contents is not where to start — but on its
-`Application` module (`entryPoint` in `fileset.ts`: else the shallowest module
-outside the tests), with that file's Woop beside it and the file tree open. The
-Hub is still one tab away, and its empty state says how a gloom starts. (It used
-to have **no Hub at all**, with `+ New Gloom` pulsing alone in the band; both went
-when the band became places.) `DocPane` stays mounted with no gloom open
-(`gloom={false}`) because it owns the reach diagram's hover and trace wiring.
-With no file open either, the Woop is not left blank — an empty pane read as
-broken — but says what each side is. A new gloom is named before it exists (see
-below) and starts as the invitation (`INVITATION` in `commands/docs.rs`), or —
-started from a selection — as that reference. Opening a gloom lands the code pane
-on the first module its prose names.
+**Every project lands on its Hub — a new one too.** With no glooms the Hub's
+empty state is **two ways in, side by side**, each with the one button that does
+it: *Woop — explore the codebase* and *Gloom — explain what you found* (`+ New
+gloom`, or select code → *Write about this* / *Draw this*), in their sides' own
+colours. So the first screen of a new folder explains the choice instead of
+making it. *Woop the codebase* (`woopFromHub`) opens the project's entry point —
+its `Application` module, where the app boots, else the shallowest module outside
+the tests (`entryPoint` in `fileset.ts`) — and opens the file tree, after the
+Hub's own effect has restored whatever was there before it.
+
+History, so it is not rebuilt: a project with no glooms once had **no Hub at
+all**, with `+ New Gloom` pulsing alone in the band and the tree forced open;
+then, briefly, it opened straight on its entry point. Both made the choice for a
+newcomer before they knew there was one. A paragraph of advice was the empty
+Hub's first version; two choices you can act on read faster.
+
+`DocPane` stays mounted with no gloom open (`gloom={false}`) because it owns the
+reach diagram's hover and trace wiring. With no file open either, the Woop is not
+left blank — an empty pane read as broken — but says what each side is. A new
+gloom is named before it exists (see below) and starts as the invitation
+(`INVITATION` in `commands/docs.rs`), or — started from a selection — as that
+reference. Opening a gloom lands the code pane on the first module its prose
+names.
 
 **The band holds places, not actions** (`mockup/flow.html`): **HUB** `⌘1`, then
 the open gloom as a tab — its kind's icon, its name in the serif, `⌘3`, and `×`

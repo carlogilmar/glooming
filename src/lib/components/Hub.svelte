@@ -34,6 +34,7 @@
     onchanged,
     ondeleted,
     onback,
+    onwoop,
   }: {
     project: Project;
     data: Hub;
@@ -52,6 +53,8 @@
     onchanged: () => void;
     ondeleted: (id: number) => void;
     onback?: () => void;
+    /** Leave the Hub for the code — at the project's entry point if nothing is open. */
+    onwoop?: () => void;
   } = $props();
 
   // ---- what is shown --------------------------------------------------------
@@ -443,14 +446,36 @@
 
 <div class="hub">
   {#if !data.glooms.length && !data.topics.length}
+    <!-- A project nobody has explained yet. Not a paragraph of advice: the two
+         things you can do here, side by side — explore it, or start explaining
+         it — each with the one button that does it. -->
     <div class="first">
+      <h2>Hub</h2>
       <h3>Nothing explained about {project.name} yet</h3>
-      <p>
-        Every file has its Woop — open one from the tree or <kbd>⌘T</kbd>. When something clicks, select
-        it in the code and <b>Write about this</b> or <b>Draw this</b>, or start one here. Glooms collect
-        on this page, in the order a newcomer should read them.
-      </p>
-      <button class="tbtn primary" onclick={onnew}>+ Start a gloom</button>
+      <p class="lede">Two ways in — and you will use both.</p>
+      <div class="ways">
+        <div class="way woop">
+          <span class="ww">Woop</span>
+          <b>Explore the codebase</b>
+          <p>
+            Every file shows you what it is: its moduledoc, its functions, what it reaches. Nothing to
+            write, nothing saved — just read.
+          </p>
+          <button class="go" onclick={() => onwoop?.()}>Woop the codebase →</button>
+          <span class="keys"><kbd>⌘2</kbd> · <kbd>⌘T</kbd> to find a file</span>
+        </div>
+        <div class="way gloom">
+          <span class="ww">Gloom</span>
+          <b>Explain what you found</b>
+          <p>
+            Worked something out? Keep it in your own words — as text that walks the code, or as a
+            diagram of it.
+          </p>
+          <button class="go" onclick={onnew}>+ New gloom</button>
+          <span class="keys">or select code → <i>Write about this</i> / <i>Draw this</i></span>
+        </div>
+      </div>
+      <p class="after">Glooms collect on this page, in the order a newcomer should read them.</p>
     </div>
   {:else}
     <!-- One scroll for the whole page: the masthead is the top of the Hub's
@@ -1106,24 +1131,99 @@
   }
 
   .first {
-    max-width: 520px;
-    margin: 70px auto;
+    max-width: 720px;
+    margin: 0 auto;
+    padding: 30px 22px 40px;
     text-align: center;
     color: var(--fg-dim);
     line-height: 1.6;
+    overflow: auto;
+  }
+  /* The same masthead as a Hub with glooms, so it is recognisably the place. */
+  .first h2 {
+    margin: 0 0 14px;
+    font-family: var(--display);
+    font-size: 30px;
+    letter-spacing: 0.3em;
+    margin-right: -0.3em;
+    text-transform: uppercase;
+    color: var(--gloom-deep);
   }
   .first h3 {
-    margin: 0 0 8px;
+    margin: 0;
     font-family: var(--serif);
     font-size: 22px;
     color: var(--fg);
   }
-  .first kbd {
-    font-family: var(--mono);
-    font-size: 11px;
+  .first .lede {
+    margin: 4px 0 22px;
   }
-  .first .tbtn {
-    margin-top: 14px;
+  .ways {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 14px;
+    text-align: left;
+  }
+  /* Each way wears its own side's colour, as the band's wordmark does: the
+     Woop's warm gold, the Gloom's teal. */
+  .way {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 16px 18px;
+    border-radius: 10px;
+    border: 1px solid var(--doc-line);
+    --c: var(--read);
+    background: color-mix(in srgb, var(--c) 6%, var(--doc-bg));
+  }
+  .way.gloom {
+    --c: var(--gloom-deep);
+  }
+  .way .ww {
+    font-family: var(--display);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.24em;
+    text-transform: uppercase;
+    color: var(--c);
+  }
+  .way b {
+    font-family: var(--serif);
+    font-size: 17px;
+    color: var(--doc-fg);
+  }
+  .way p {
+    margin: 0 0 6px;
+    font-size: 12.5px;
+    flex: 1;
+  }
+  .way .go {
+    align-self: flex-start;
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 6px 14px;
+    border-radius: 7px;
+    cursor: pointer;
+    color: color-mix(in srgb, var(--c) 80%, var(--fg));
+    background: color-mix(in srgb, var(--c) 14%, var(--doc-bg));
+    border: 1px solid color-mix(in srgb, var(--c) 55%, var(--doc-line));
+  }
+  .way .go:hover {
+    background: color-mix(in srgb, var(--c) 22%, var(--doc-bg));
+  }
+  .way .keys {
+    font-size: 11px;
+    color: var(--fg-faint);
+  }
+  .way kbd {
+    font-family: var(--mono);
+    font-size: 10.5px;
+  }
+  .first .after {
+    margin: 22px 0 0;
+    font-size: 12px;
+    color: var(--fg-faint);
   }
 
   /* The quick look sits over the Hub only, on the doc pane's paper. */

@@ -187,19 +187,6 @@
     }
   });
 
-  /**
-   * A project with no glooms opens on its files. The Hub is a table of contents,
-   * and an empty one is a page saying nothing; what a newcomer can do on day one
-   * is pick a file and look at its Woop, so the tree is where they start. Runs on
-   * the transition only (it reads `noGlooms`, nothing else), so ⌘B can still
-   * close it — and declared after the Hub's effect, so deleting the last gloom
-   * from the Hub opens the tree rather than restoring whatever was before.
-   * Not persisted, like the Hub's: `sidebar` keeps meaning what you chose.
-   */
-  $effect(() => {
-    if (noGlooms) side = true;
-  });
-
   function toggleSide() {
     side = !side;
     try {
@@ -553,19 +540,11 @@
   }
 
   /**
-   * Nothing written in this project yet. It does not LAND on the Hub — it opens
-   * on its entry point with that file's Woop (`enterProject`) — but the Hub is
-   * there to go to, saying how a gloom starts: `+ New Gloom` lives in it now,
-   * and the band holds only places.
-   */
-  const noGlooms = $derived(!!project && hubData.glooms.length === 0);
-
-  /**
    * The Hub fills the two panes when nothing is open yet, or when you asked for
    * it. Opening a gloom or a file from anywhere steps it aside; esc returns to
    * whatever was open, which is still there — the gloom, the file, the trail.
    */
-  const hubFull = $derived(!!project && (hubPage || (!doc && !currentPath && !noGlooms)));
+  const hubFull = $derived(!!project && (hubPage || (!doc && !currentPath)));
   /** There is work behind the Hub to go back to. */
   const hubOverWork = $derived(hubFull && (!!doc || !!currentPath));
 
@@ -650,12 +629,6 @@
       hubData = hub;
       liveBranch = branch;
       project = p;
-      // Nobody has explained this codebase yet: start where it starts, with that
-      // file's Woop — the Application module, or the shallowest module there is.
-      if (!hub.glooms.length) {
-        const entry = entryPoint(idx);
-        if (entry) await openPath(entry);
-      }
     } catch (e) {
       error = clean(e);
     }
@@ -761,6 +734,24 @@
       await tick();
     }
     docPane?.show("gloom");
+  }
+
+  /**
+   * "Woop the codebase" on an empty Hub: back to the code, and if nothing is
+   * open yet, at the project's entry point — its `Application` module, where
+   * the app boots, else the shallowest module (`entryPoint`).
+   */
+  async function woopFromHub() {
+    hubPage = false;
+    if (!currentPath) {
+      const entry = entryPoint(index);
+      if (entry) await openPath(entry);
+      // A newcomer exploring wants the map: open the tree — after the Hub's
+      // effect has restored whatever was there before it, or it would undo this.
+      await tick();
+      side = true;
+    }
+    if (doc) docPane?.show("woop");
   }
 
   /** This file's Woop — ⌘2, the code pane's Woop button. Over a gloom, a sheet. */
@@ -1576,6 +1567,7 @@
           onchanged={loadGlooms}
           ondeleted={onDocDeleted}
           onback={() => (hubPage = false)}
+          onwoop={woopFromHub}
         />
       {:else}
       <div class="split">
