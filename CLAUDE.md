@@ -235,6 +235,8 @@ mockup/workspace.html          THE CONTRACT for the project model: home, explori
                                (its sidebar-of-glooms and split pane were since replaced — see the Hub, Woop and Gloom)
 mockup/hub.html                the Hub: topics in columns, Recent, quick look (its modal state was cut)
 mockup/diagrams.html           diagram glooms: the canvas, nodes as references, notes, lines; choosing the type
+mockup/ask.html                Gloom-lang (planned, IMPLEMENTATION_PLAN.md §12): a query section in a gloom, answered
+                               from the whole project — list, tree, the reach diagram as a graph, claims
 mockup/broadway.html           the Broadway Woop: how start_link wires it, and the lifecycle graph
 mockup/index.html              the original single-file contract — parser line numbers are pinned to it
 mockup/deps.html               the reach diagram's visual contract
@@ -253,7 +255,7 @@ scripts/motion-audit.py        every animation vs its reduced-motion rule
 scripts/effect-audit.py        $effects that read and write the same $state
 scripts/component-audit.py     components imported but never rendered
 app-icon.png                   icon source (1024², RGBA); also copied to static/
-IMPLEMENTATION_PLAN.md         the v1 reasoning, plus §10: what the project model changed and why
+IMPLEMENTATION_PLAN.md         the v1 reasoning; §10 what the project model changed; §12 Gloom-lang, planned
 README.md                      one paragraph, requirements, getting started — nothing else
 
 src/
@@ -320,6 +322,8 @@ src-tauri/
   migrations/0005_topics.sql   topics, and a gloom's topic and place
   migrations/0006_diagram_glooms.sql   a gloom's kind, and a diagram's canvas as JSON
   tests/pipeline.rs            end-to-end parse checks, pinned to the mockup
+  tests/fixtures/shop/         the dummy project mockup/ask.html answers from (shop_changed/ overlays its
+                               two "code change" toggles) — Gloom-lang's tests are pinned to it
 ```
 
 ## Core concepts

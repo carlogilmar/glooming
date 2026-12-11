@@ -494,3 +494,232 @@ detail. The short version of the reasoning:
   gloom is empty, enforced in the backend (`set_doc_kind`, `is_untouched`).
 - **Svelte Flow** (`@xyflow/svelte`) for the canvas — dragging, connecting,
   zoom, selection and resizing are not where this tool's ideas are.
+
+## 12. Gloom-lang: ask your codebase (2026-12)
+
+`mockup/ask.html` is the contract — open it, it computes every answer from a
+dummy project with a few regexes standing in for tree-sitter. This section is the
+plan for building it for real, in the order it should be built. Nothing here is
+built yet.
+
+### Why
+
+Glamorous Toolkit's argument is that developers read code because reading handles
+any context, but slowly and inaccurately — and that a tool built for the question
+is fast and accurate. The Woop already answers fixed questions about one file. A
+gloom-lang query is the step after: **the reader asks**, across the whole project,
+and the answer is code you can click. A gloom stores the question, never the
+answer, so a gloom becomes a live explanation of the design: `expect_none()`
+turns a question into a claim about the design that says the day the code stops
+keeping it.
+
+### The language
+
+```
+query   := source ( "|>" step )*
+source  := Module | Module.fun | Module.fun/arity | functions() | modules()
+step    := name "(" arg? ")"
+arg     := "depth:" N  |  Part.Of.App  |  "text with * wildcards"
+```
+
+Whitespace and newlines are free; one step per line reads well. Names resolve as
+references in prose do — the full name, or the shortest unique dot-suffix — with
+**the project's own modules first** (`Repo` is `MyApp.Repo`, not the `Ecto.Repo`
+it uses). Completion always writes the full name.
+
+Every value has a **kind**, and every step takes kinds and gives one — which is
+what makes completion after `|>` offer only what fits, and what makes the errors
+specific:
+
+| Step | Takes | Gives | Asks |
+|---|---|---|---|
+| `called_by(depth: N)` | function / module, functions, modules | call sites | who calls it; `depth` follows callers' callers (default 1, max 6) |
+| `calls(depth: N)` | function / module, functions | call sites | what it calls |
+| `used_by()` | a module | modules | what `use`s it or declares it `@behaviour` |
+| `within(Part)` | sites, modules, functions | the same | only inside a namespace (`MyAppWeb`, `MyApp.Workers`) |
+| `named("pat")` | modules, functions | the same | by name; `*` is the wildcard |
+| `modules()` | sites, functions | modules | the modules they are in, with a count |
+| `functions()` | sites, modules | functions | the functions they are in |
+| `expect_none()` | sites, modules, functions | a verdict | a claim: this should find nothing |
+
+`called_by` was `callers` in the mockup for a while: beside `calls` the two
+differed by two letters and read as one thing. Now each reads as a sentence with
+its subject on the left, and `called_by` matches `used_by`.
+
+**Not in v1, on purpose:** unused-code queries (static analysis cannot see
+`apply/3` or dynamic dispatch, so it would call live code dead); domain views
+(routes, schema fields, queues — each needs its own parser, and comes after the
+core proves itself, the way the Broadway Woop did); set operations, sorting,
+`expect_some`. Wait for real glooms to ask for them.
+
+### The model: every file, parsed in the background
+
+The index stays names only. Beside it, a **project model**: every `.ex`/`.exs`
+parsed with tree-sitter, in memory, per project.
+
+- **Measured** with the real parser, release build, one thread: `ams_pipeline`,
+  383 files / 78,005 lines, **0.34 s**; `auth_service`, 255 / 28,892, 0.13 s —
+  about 4.4 µs a line. Split across cores, a million-line app is under a second.
+- **Opening never waits.** The project lands on its Hub as now; the build starts
+  at the same moment on a blocking thread, split into chunks over
+  `std::thread::available_parallelism()` with `std::thread::scope` (no new
+  dependency). The code pane, the Woop and references are untouched — they parse
+  the one file on screen, as today. **Only queries wait.**
+- **Fresh on focus, incrementally.** The window regaining focus already re-reads
+  loaded files and rebuilds the index (`returned` in `+page.svelte`). It also
+  asks the model to refresh: stat every file (mtime + size — milliseconds for
+  hundreds), re-parse only what changed, drop what is gone, add what is new, and
+  rebuild the call index from the per-file facts. A branch switch is a bigger
+  batch on the same path.
+- **A generation counter.** Each build or refresh bumps it; a result carrying an
+  old generation is discarded, so two quick focus events never leave answers
+  computed from a mix of versions.
+- **No disk cache, no re-parse button, no file watcher — yet.** A disk cache at
+  0.34 s would mostly invent a staleness problem (the index's own argument).
+  Freshness is the tool's job, not the user's. A watcher (`notify`, debounced)
+  is the answer if Glooming-on-a-second-monitor turns out to matter; focus is
+  the loop people actually use. Revisit the cache if a real project passes ~2 s.
+
+**What the parser must add.** `ModuleInfo.deps` records only *aliased* modules'
+calls, deliberately — the reach diagram is about declared dependencies. Queries
+need every call, so each module gains, beside it and `#[serde(skip)]` (the file
+outline sent to the frontend does not grow):
+
+- `calls: Vec<Call>` — `{ caller: Option<name/arity>, module, fun, arity, line }`,
+  for remote calls with aliases resolved (`alias A.{B, C}`, `as:`), full names
+  (`Ecto.Changeset.change`), `__MODULE__`, and local calls to the module's own
+  functions; `|>` adds one to the arity (the existing `call_arity` rule).
+- `uses: Vec<Use>` — `{ module, line, how: Use | Behaviour }` for `use X` and
+  `@behaviour X`.
+- `unfollowed: u32` — calls it saw and cannot resolve: `apply/3`, `mod.fun()`
+  on a variable, `&Mod.fun/2` captures, calls through `import`. Answers report
+  the count ("1 dynamic call not followed"), because a missing caller must never
+  read as proof that there is none — the reach diagram's `import` rule again.
+
+Files that fail to read (binary, >2 MB) or parse only partly are counted, and an
+answer says so ("1 file could only be partly read").
+
+### Where it runs: Rust
+
+Queries run **next to the model**, in Rust, so outlines never cross the IPC
+boundary. The frontend gets names for completion and answers to draw.
+
+| Command | Does |
+|---|---|
+| `model_build(path)` | start a build; emits `model://progress {done, total, generation}`, then `model://ready {files, lines, ms, generation}` |
+| `model_refresh(path)` | the incremental refresh; emits `model://changed {reread: [paths], generation}` |
+| `analyze_query(path, text, cursor)` | the editor's every keystroke: token spans with their state (name resolved / unknown / ambiguous, step known / unknown), the kind flowing at the cursor, and completions for it |
+| `run_query(path, text)` | the answer: the final kind, its items (with `hop` for depth), a verdict for claims, `unfollowed` / partly-read counts, or a positioned error |
+
+One grammar, one kind table, one resolver — in Rust. The mockup kept them in JS
+and the help card, the completion and the errors had to agree by hand.
+
+New code: `src-tauri/src/model/` (the per-file store, build, refresh, call
+index), `src-tauri/src/query/` (`lang.rs` tokens and parse with spans,
+`eval.rs` the steps, `complete.rs`), `src-tauri/src/commands/query.rs` (thin).
+`AppState` gains the model behind a lock, keyed by project path.
+
+### The UI
+
+- **The band says it is reading** — `Reading the project · 212 of 383 files`, then
+  `383 files · read`, fading — but only if the build takes longer than ~300 ms; a
+  flash of status on a small project is noise. A refresh says `re-read 3 files`
+  the same way. No modal, no blocking spinner: a tool opened fifty times a day
+  must not hold you at the door. A `model` store (`src/lib/stores/model.svelte.ts`)
+  listens to the events.
+- **A query section** (`QueryCell.svelte`): ▶, the editor, `?`, `×`; under it one
+  line — the count, `● live` or `edited — ▶ to run`, and List / Graph — then the
+  answer. The editor is a textarea over a highlighted mirror (the `/` menu's
+  mirror trick): names as badges, steps in the query hue (`--ask`, a new token —
+  cyan, `--syn-at`'s hue), unknowns with an amber wavy underline. Completion
+  opens under the caret (the editor is monospace, so a column is a width).
+  `⌘↵` runs; an edited query dims its old answer until it runs again.
+- **Stored as a fence**: ` ```query ` with the query inside, ` ```query graph `
+  for the graph form. `markdownit.ts` renders the fence as a mount point; the pane
+  mounts a `QueryCell` into each after render. Mind *a sole `{@html}` owns its
+  parent's children*: the mount points live inside the rendered HTML and are
+  re-mounted after every render, never inserted beside it.
+- **`+ Query`** in the rendered note: hovering the gap between two blocks offers
+  it, and one sits at the end. Blocks carry their source line (markdown-it's
+  `map`), so the insert lands in the markdown at the right line. Editing a query
+  in place rewrites its fence, as the ambiguity chooser rewrites a reference.
+- **The answer**:
+  - *List* — one row per result, what it is then where (`MyApp.Checkout.complete/1
+    — checkout.ex:7`). A `depth:` answer is a **tree**, each function under the
+    one it leads to, a chain that comes back on itself marked *loops back*.
+  - *Graph* — **the Woop's reach diagram, asked a question**: boundaries with
+    their functions inside, only the lines that pierce them, the right column
+    ordered by barycentre, app / library / stdlib inks. `called_by()` is every
+    calling module reaching the one thing; `calls()` is exactly the Woop's
+    picture of one function. A `depth:` answer unrolls into one column per hop,
+    calls always left to right. Hover traces; **a click pins**, and every path
+    through the pinned function keeps flowing while you read the code it opened
+    — click it again, or empty space, to let go.
+  - Anything clicked opens in the code pane, as a reference does.
+  - There is no table: it said what the list says.
+- **Live**: every query that is not mid-edit reruns on `model://ready` and
+  `model://changed`. New rows ring once; a pin survives if its function does; a
+  claim that breaks turns its section amber.
+- **Reading mode walks the prose only.** Every query section collapses to its one
+  line while `▷ Gloom` runs and opens again, untouched, when it stops. A query is
+  clicked, not read: walking into each answer — tried in the mockup, a deep one in
+  execution order — turned interactive data into a slideshow. The editor's
+  highlighted names are not `code.ref`, so the walk does not see them.
+- **`?`** on a query: every step with what it takes and gives, the ones that fit
+  at the caret lit, and a link to the **Gloom-lang guide** — eight recipes, a
+  question beside the query that answers it, and nothing else. A longer guide was
+  written and cut: too much to read; the recipes were what got used.
+- **Diagram glooms: no queries in v1.** A query node on a canvas is a later idea.
+
+### Milestones
+
+Each ends with `cargo test`, `cargo clippy`, `pnpm check` and the three audits
+clean, and a hand-off saying what to look at.
+
+| | Build | Done when |
+|---|---|---|
+| **Q0** | Fixture — done: `src-tauri/tests/fixtures/shop/` is the mockup's dummy project, file for file; `shop_changed/` holds the two "code change" toggles (overlay it on `shop`) | — |
+| **Q1** | Parser facts: `calls`, `uses`, `unfollowed` on `ModuleInfo`, `#[serde(skip)]` | unit tests per shape: alias forms, `__MODULE__`, pipe arity, local calls, `use` / `@behaviour`, each unfollowed form; the wire format unchanged (`the_wire_format_is_camel_case`) |
+| **Q2** | `model/`: parallel build, incremental refresh, generation, events; `model_build` / `model_refresh` | builds `shop`; a refresh after overlaying `shop_changed` re-reads exactly 3 files; a deleted file leaves the model; a stale generation is dropped |
+| **Q3** | `query/`: tokens, parse with spans, kinds, the eight steps, `depth`, errors; `analyze_query` / `run_query` | **every row of the table below**, as a Rust test |
+| **Q4** | Frontend `model` store; band status; build in `enterProject`, refresh in `returned` | open a project: Hub at once, status only if slow; edit a file in your editor, come back: `re-read 1 file` |
+| **Q5** | `QueryCell`: fence, mount, editor + mirror, analyze-driven badges and completion, ▶ / `⌘↵`, List and tree, `+ Query`, `×`, edit-in-place rewriting the fence | a query typed with completion alone; the stored markdown is the fence and nothing else |
+| **Q6** | Graph: reach and chain renderers (`src/lib/queryGraph.ts`), hover trace, pin | the `called_by`, `calls`, `depth`, `used_by` and `modules()` pictures match the mockup |
+| **Q7** | Liveness and reading: rerun on model events, ring, pin retention, edited dim; collapse in read mode; `?` card and the recipes guide; `--ask` in both themes and read mode | `shop` → overlay `shop_changed` → focus: the claim flips to ✓ and `Refunds.recharge/1` rings in |
+| **Q8** | `CLAUDE.md`: a *Gloom-lang* section (what is here, as built); mockup list; motion audit for the trace, ring and pin | — |
+
+### The answers, pinned
+
+From the mockup, against `fixtures/shop` (and `shop` + `shop_changed` where
+said). Q3 makes each a test. Sites are written `caller @ file:line`.
+
+| Query | Answer |
+|---|---|
+| `MyApp.Billing.charge/2 \|> called_by()` | `Checkout.complete/1 @ checkout.ex:7`, `Subscriptions.Renewal.renew/1 @ renewal.ex:8`, `Workers.RetryCharge.perform/1 @ retry_charge.ex:10`, `MyAppWeb.InvoiceController.pay/2 @ invoice_controller.ex:9` |
+| `MyApp.Billing.charge/2 \|> called_by(depth: 3)` | the four above, then hop 2: `Scheduler.renew_due/1 @ scheduler.ex:7`, `MyAppWeb.CheckoutController.create/2 @ checkout_controller.ex:6`; hop 3: `Workers.RenewalCron.perform/1 @ renewal_cron.ex:7` |
+| `MyApp.Checkout.complete/1 \|> calls()` | `Orders.invoice_for/1 @ :5`, `Billing.charge/2 @ :7`, `Orders.mark_complete/2 @ :8` |
+| `MyApp.Workers.RenewalCron.perform/1 \|> calls(depth: 3)` | `Scheduler.renew_due/1`, `DateTime.utc_now/0`; hop 2: `Repo.all/1`, `Scheduler.due_query/1`, `Enum.each/2`, `Renewal.renew/1`; hop 3: `Ecto.Query.where/3`, `Plan.next_invoice/1`, `Billing.charge/2` |
+| `Oban.Worker \|> used_by()` | `Workers.RenewalCron`, `Workers.RetryCharge`, `Workers.SendReceipt` — all `use` |
+| `MyApp.PaymentProvider \|> used_by()` | `MyApp.Gateway` — `@behaviour` |
+| `modules() \|> within(MyApp.Workers)` | `RenewalCron`, `RetryCharge`, `SendReceipt` |
+| `functions() \|> named("mark_*")` | `Billing.mark_paid/2`, `Orders.mark_complete/2` |
+| `MyApp.Repo \|> called_by() \|> modules()` | `Billing` ×1, `Orders` ×2, `Subscriptions.Scheduler` ×1, `Workers.RetryCharge` ×1, `MyAppWeb.InvoiceController` ×1 |
+| `MyApp.Repo \|> called_by() \|> functions()` | `Billing.mark_paid/2`, `Orders.invoice_for/1`, `Orders.mark_complete/2`, `Scheduler.renew_due/1`, `RetryCharge.perform/1`, `InvoiceController.pay/2` |
+| `MyApp.Repo \|> called_by() \|> within(MyAppWeb) \|> expect_none()` | ✗ broken — `InvoiceController.pay/2 @ invoice_controller.ex:7` |
+| the same, `shop` + `shop_changed` | ✓ holds |
+| `MyApp.Billing.charge/2 \|> called_by()`, `shop` + `shop_changed` | the four, plus `Admin.Refunds.recharge/1 @ refunds.ex:6` |
+| `MyApp.Billing.charge/2 \|> used_by()` | error — *used_by() takes a module — here it gets a function* |
+| `MyApp.Billing.charge/2 \|> callers()` | error — *No step callers() — did you mean called_by()?* |
+| `Biling.charge \|> called_by()` | error — *No module Biling in this project* |
+| `… \|> called_by() \|> named("x")` | error — *named() takes modules or functions — here it gets call sites* |
+| `… \|> called_by(depth: x)` | error — *called_by() takes nothing, or depth: 3* |
+
+### Open questions
+
+- **The Hub and claims.** A broken `expect_none()` is the strongest signal a gloom
+  can carry; showing it as the Hub's `⚠` is likely right, and needs the Hub to run
+  queries (it renders notes already, through `factsOf`).
+- **Queries in diagram glooms** — a node whose content is an answer.
+- **A watcher**, if the second-monitor case is real.
+- **Export** — the fence travels as text and resolves on any checkout of the same
+  repository; nothing extra is needed, but it is worth saying when export returns.
