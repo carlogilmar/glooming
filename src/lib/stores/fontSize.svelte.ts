@@ -16,7 +16,22 @@ export interface FontSize {
   reset(): void;
 }
 
+/**
+ * One store per key, shared: the pane's A−/A+ and the shell's ⌘+ / ⌘− / ⌘0 must
+ * move the same size, and a pane that remounts (the code pane does, per file)
+ * must not start a second copy of it.
+ */
+const stores = new Map<string, FontSize>();
+
 export function fontSize(key: string, initial: number): FontSize {
+  const known = stores.get(key);
+  if (known) return known;
+  const store = makeFontSize(key, initial);
+  stores.set(key, store);
+  return store;
+}
+
+function makeFontSize(key: string, initial: number): FontSize {
   let size = $state(initial);
 
   return {

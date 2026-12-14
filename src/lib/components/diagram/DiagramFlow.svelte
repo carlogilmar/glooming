@@ -54,6 +54,7 @@
     onshowfile,
     onneed,
     onswap,
+    inline = false,
   }: {
     /** The stored canvas, read once when the gloom opens. */
     diagram: string | null;
@@ -70,7 +71,22 @@
     onneed?: (path: string) => void;
     /** "Rather write it?" — offered only while the canvas is empty. */
     onswap?: () => void;
+    /**
+     * A diagram inside a note, among prose and queries. The NOTE scrolls: the
+     * wheel pans the canvas only once you have clicked into it, or a page with a
+     * diagram on it would catch every scroll that passed over it. Its undo keys
+     * are its own only while it is the one you are working in — two diagrams on
+     * a page must not both undo.
+     */
+    inline?: boolean;
   } = $props();
+
+  // Clicked into, for an inline canvas. Plain DOM events set it; nothing reads
+  // and writes it in one effect.
+  let active = $state(false);
+  function onWindowDown(e: PointerEvent) {
+    if (inline) active = !!wrap?.contains(e.target as HTMLElement);
+  }
 
   const flow = useSvelteFlow();
 
@@ -179,6 +195,7 @@
     keyhint.show(keys, did ? yes : no, !did);
 
   function onKey(e: KeyboardEvent) {
+    if (inline && !active) return;
     if (e.key === "Escape" && linking) {
       stopLink();
       return;
@@ -481,12 +498,14 @@
   }
 </script>
 
-<svelte:window onkeydown={onKey} />
+<svelte:window onkeydown={onKey} onpointerdown={onWindowDown} />
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="canvas"
   class:linking={!!linking}
+  class:inline
+  class:active
   bind:this={wrap}
   ondblclick={onDblClick}
   onpointermove={(e) => {
@@ -506,8 +525,9 @@
     maxZoom={2}
     zoomOnDoubleClick={false}
     zoomOnScroll={false}
-    zoomOnPinch
-    panOnScroll
+    zoomOnPinch={!inline || active}
+    panOnScroll={!inline || active}
+    preventScrolling={!inline || active}
     deleteKey={["Backspace", "Delete"]}
     defaultEdgeOptions={{ type: "gloom", markerEnd: MARKER }}
     isValidConnection={validConnection}

@@ -19,9 +19,11 @@ code in the order your prose takes it, across modules — including ones nobody
 opened. A project collects glooms, one per thing you worked out, arranged in the
 Hub by topic.
 
-A gloom is **text or a diagram**, chosen when it is named. A diagram gloom is a
-canvas of references you place and connect, explored by clicking rather than
-walked — every node opens its code (see *Diagram glooms*).
+A gloom is **a note**: prose and references, with **Woop queries** and
+**diagrams** among them — a diagram is a canvas of references you place and
+connect, explored by clicking, every node opening its code (see *A note holds
+diagrams too*). There used to be two types, text and diagram, chosen when a
+gloom was named; diagram glooms made then still open as they were.
 
 A gloom stores your words and references and nothing else — prose, or a canvas
 of nodes, notes and lines. The code is **always read live**, so
@@ -282,6 +284,7 @@ src/
       Divider.svelte           the draggable split between code and the right pane, double-click reset
       Hub.svelte               the project's front page and ⌘K: topics, Recent, filter, quick look, delete
       QueryCell.svelte         one Gloom-lang query in a gloom: editor, completion, ▶, the answer (list/tree/graph)
+      DiagramBlock.svelte      a diagram inside a note: the diagram canvas, inline, stored as a ```diagram fence
       GloomLangGuide.svelte    the guide: eight recipes, a question beside the query that answers it
       ModelStatus.svelte       the band's "Reading the project · 212 of 383 files" / "re-read 3 files"
     stores/
@@ -418,6 +421,12 @@ gloom is named before it exists (see below) and starts as the invitation
 (`INVITATION` in `commands/docs.rs`), or — started from a selection — as that
 reference. Opening a gloom lands the code pane on the first module its prose
 names.
+
+**The band keeps the last three glooms you opened as tabs** — going back to
+the one you were just in was the Hub, a search and a click. Their places are
+**stable** (switching does not reshuffle them), a fourth replaces the one used
+longest ago, and they are remembered per project (`gloomTabs:<id>`). `×` takes a
+tab away, and closes the gloom too if it is the open one; `⌘3` is the open one.
 
 **The band holds places, not actions** (`mockup/flow.html`): **HUB** `⌘1`, then
 the open gloom as a tab — its kind's icon, its name in the serif, `⌘3`, and `×`
@@ -1258,6 +1267,9 @@ the accent, is copyable (a branch name is something you are about to type somewh
 else), and is keyed on its own value so it plays its arrival when it changes.
 
 **`← Home` is a way out and looks like one** — filled, bolder, first in the row.
+**It is not there while you are in a gloom**: one click from the band's HUB, it
+was clicked by accident on the way to the Hub. It is back on the Hub — even with
+a gloom left open behind it — and once the gloom is closed.
 Re-parse, the library button, the file button and the staleness notices have all
 left this row on the way here; there is nothing to re-parse when nothing is
 snapshotted.
@@ -1543,7 +1555,8 @@ place on both sides of the window.
 walked with `▷ Gloom`) or `diagram` (a canvas, explored). Every gloom from before
 diagrams is text — the migration's default.
 
-**Choosing it is made cheap rather than removed.** `NewGloomModal` asks the name
+*History — the type is no longer asked (see *A note holds diagrams too*).*
+**Choosing it is made cheap rather than removed.** `NewGloomModal` asked the name
 first, then two cards with a picture each of what you will get. The type you used
 last is preselected (`gloomKind` in storage), so the common case is still name,
 ↵; ↑/↓ switch the type without leaving the field; the button says what it will
@@ -1672,6 +1685,48 @@ node components draw themselves — and its `--xy-*` tokens are set from the app
 Wheel pans and a pinch zooms (`panOnScroll`, `zoomOnPinch`); double-click is the
 picker, not zoom. The attribution link is hidden: in a Tauri window it would
 navigate the app's own webview away.
+
+### A note holds diagrams too
+
+A text gloom can carry **diagrams among its prose, references and queries** —
+`+ Diagram` beside `+ Woop`, between blocks and at the end. The diagram gloom's
+own canvas (`DiagramBlock` around `DiagramCanvas`), stored as a ` ```diagram `
+fence holding its JSON — the markdown is still the data, and `diagramFence`
+lengthens the fence if a note's text contains one. Mounted and moved exactly as
+query sections are (`placeQueries`, which now places both).
+
+- **The note scrolls; the canvas pans only once clicked into** (`inline` on
+  DiagramFlow: `preventScrolling`, `panOnScroll` and pinch-zoom follow `active`),
+  or every scroll passing over a diagram would be caught by it. Its undo keys are
+  its own only while active — two diagrams on a page must not both undo.
+- **420px in the note; *⤢ Open* lays it over the window as a workspace** to
+  build in — a frame on `<body>` (a portal: anything positioned inside the note
+  is clipped and transformed by it), the gloom's name in its header, the canvas
+  behaving as a full canvas, esc or *Done* to come back. **One canvas at a
+  time**: the block shows *Open in the workspace* while it is, and remounts with
+  what was built there — two live canvases on one diagram could disagree. A
+  *Taller* toggle came first and was cut: building wants the whole window, and a
+  taller block in a scrolling note is still a block in a scrolling note.
+- It reports every frame of a drag; the note is rewritten once the canvas has
+  been still for 500ms, because each rewrite re-renders the note.
+- **`×` asks first** (a dialog naming the query, or how many nodes go), because
+  the note has no undo past the editor's — unless the block is empty, when there
+  is nothing to lose and asking would be one more click for nothing.
+- **`+ Woop` / `+ Diagram` at the end sit right after the last block**, with the
+  note's bottom room moved below them. The workspace is centred, at most
+  1080×720, with the window showing round it — edge to edge it read as a second app.
+- ***Add to "…"* goes to the diagram last clicked into**, if the page has one,
+  else into the text as before (`addToDiagram`).
+- **One opinion about health, still**: `proseOf` writes a note's diagram fences
+  out as their references (`withDiagramsAsProse`), so the Hub, the file loader
+  and the tree read a diagram in a note as they read a diagram gloom.
+- **A gloom is just a note now.** `NewGloomModal` asks the name and nothing
+  else — the type cards, *last used*, ↑/↓ and *Rather draw it?* are gone — and
+  every new gloom is `text`. *Draw this* from a selection makes a note whose
+  first block is a diagram holding that reference. Diagram glooms made before
+  still open as canvases (their *Rather write it?* offer stays for an empty
+  one); nothing migrates them. *Keep this answer as a diagram* (a query's graph
+  copied into an editable diagram) was discussed and left for later.
 
 ### Gloom-lang: ask your codebase
 
@@ -1816,6 +1871,12 @@ insert symbols. **Not Ctrl**: ⌃+letter is Cocoa text editing in every field (�
 ⌃E, ⌃K…). The rest still work — `⌘T`/`⌘O` find, `⌘P` functions, `⌘[`/`⌘]` the
 trail, `⌘S`, the code pane's vim motions — but `?` shows only the seven. It was a
 ten-section manual; what you open `?` for is the key you forgot.
+
+**⌘+ / ⌘− / ⌘0** step the text size of the pane you last clicked in — the code
+or the note — the same stores the panes' A−/A+ move (`fontSize` hands out one
+store per key, so the shell and a pane share it), and say so in the key hint:
+`⌘+ Text 15px`. Not on `?`'s list: it is the size every Mac app's ⌘+ already
+means.
 
 ### The two mode toggles are keys as well as buttons
 

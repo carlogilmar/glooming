@@ -164,7 +164,23 @@ export function diagramProse(d: Diagram): string {
 /** The text a gloom of either kind is about — what the Hub, the file loader and
  *  search read. */
 export function proseOf(g: { kind?: string; markdown: string; diagram?: string | null }): string {
-  return g.kind === "diagram" ? diagramProse(parseDiagram(g.diagram)) : g.markdown;
+  return g.kind === "diagram" ? diagramProse(parseDiagram(g.diagram)) : withDiagramsAsProse(g.markdown);
+}
+
+/**
+ * A note's ```diagram fences, written out as their references and notes — so
+ * the Hub's health, the file loader and the tree's dots read a diagram in a note
+ * exactly as they read a diagram gloom. One opinion about health, still.
+ */
+export function withDiagramsAsProse(markdown: string): string {
+  return markdown.replace(/^(`{3,})diagram[^\n]*\n([\s\S]*?)\n\1[ \t]*$/gm, (_, _f, json) => diagramProse(parseDiagram(json)));
+}
+
+/** A ```diagram fence around a canvas — longer fences if a note's text needs them. */
+export function diagramFence(json: string): string[] {
+  let fence = "```";
+  while (json.includes(fence)) fence += "`";
+  return [fence + "diagram", json, fence];
 }
 
 /** What the add-a-node picker offers. */

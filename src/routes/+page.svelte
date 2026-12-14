@@ -16,6 +16,7 @@
   import DiagramCanvas from "$lib/components/diagram/DiagramCanvas.svelte";
   import ModelStatus from "$lib/components/ModelStatus.svelte";
   import { model } from "$lib/stores/model.svelte";
+  import { fontSize } from "$lib/stores/fontSize.svelte";
   import KeyHint from "$lib/components/KeyHint.svelte";
   import { keyhint } from "$lib/stores/keyhint.svelte";
   import Sky from "$lib/components/Sky.svelte";
@@ -28,7 +29,7 @@
   import * as ipc from "$lib/ipc";
   import type { Doc, Hub as HubData, IndexedModule, Range, ReadingFile } from "$lib/ipc";
   import { pathsToCheck } from "$lib/hub";
-  import { proseOf, serializeDiagram } from "$lib/diagram";
+  import { diagramFence, proseOf, serializeDiagram } from "$lib/diagram";
 
   /**
    * The project is what you explore; a gloom is an optional note inside it.
@@ -631,6 +632,7 @@
       index = idx;
       tree = files;
       hubData = hub;
+      loadTabs(p.id, hub.glooms.map((g) => g.id));
       liveBranch = branch;
       project = p;
       // The whole project, parsed in the background for Gloom-lang. Nothing
@@ -665,6 +667,7 @@
     tree = [];
     treeOpen = new Set();
     hubData = { topics: [], glooms: [] };
+    tabs = [];
     hubPage = false;
     back = [];
     fwd = [];
@@ -713,7 +716,8 @@
     if (doc.kind === "diagram") {
       // The canvas stays mounted under the Woop's sheet, so this lands either way.
       canvasRef?.addRef(ref);
-    } else {
+    } else if (!docPane?.addToDiagram(ref)) {
+      // A note with a diagram in it: the one last clicked into takes it.
       markdown = withRef(markdown, ref);
     }
   }
@@ -772,25 +776,25 @@
   }
 
   /** Create it, named. The backend refuses an empty name as well. */
-  async function createGloom(title: string, kind: ipc.GloomKind = "text") {
+  /**
+   * A gloom is a note. Started from a selection, the reference is its first
+   * content: *Write about this* puts it in the prose, *Draw this* as the first
+   * node of a diagram in it. Diagram glooms are no longer made — a note holds
+   * diagrams (see *A note holds diagrams too*).
+   */
+  async function createGloom(title: string) {
     if (!project) return;
     const from = seed;
     try {
       await closeGloom();
-      let d = await ipc.createDoc(project.id, title, kind);
-      // Started from a selection: the reference is its first content. Put in
-      // before the canvas or the note mounts, and saved on the usual beat.
-      if (from && kind === "diagram") {
-        const json = serializeDiagram({ nodes: [{ id: "n1", kind: "ref", ref: from.ref, x: 0, y: 0 }], edges: [] });
-        d = { ...d, diagram: json };
-      }
+      const d = await ipc.createDoc(project.id, title, "text");
       askingName = false;
       seed = null;
       hubPage = false;
       adoptDoc(d);
-      if (from && kind === "diagram") {
-        dirty = true;
-        scheduleSave();
+      if (from?.kind === "diagram") {
+        const json = serializeDiagram({ nodes: [{ id: "n1", kind: "ref", ref: from.ref, x: 0, y: 0 }], edges: [] });
+        markdown = diagramFence(json).join("\n") + "\n";
       } else if (from) {
         markdown = withRef(markdown, from.ref);
       }
@@ -800,7 +804,74 @@
     }
   }
 
+  // ---- the band's tabs: the last three glooms you opened ----------------------
+  //
+  // One tab was the open gloom and nothing else, so going back to the one you
+  // were just in meant the Hub, a search and a click. The band keeps the last
+  // three: their places in the band are STABLE — switching does not reshuffle
+  // them — and a fourth replaces the one used longest ago. Remembered per
+  // project. `×` takes a tab away; on the open gloom it also closes it.
+  const TABS = 3;
+  let tabs = $state<number[]>([]);
+  // Plain: only `addTab` reads it, to know which tab is the stalest.
+  let usedAt = new Map<number, number>();
+  const tabsKey = () => (project ? `gloomTabs:${project.id}` : null);
+
+  function saveTabs() {
+    const k = tabsKey();
+    if (!k) return;
+    try {
+      localStorage.setItem(k, JSON.stringify(tabs));
+    } catch {
+      /* remembered next time */
+    }
+  }
+
+  function loadTabs(projectId: number, alive: number[]) {
+    let ids: number[] = [];
+    try {
+      ids = JSON.parse(localStorage.getItem(`gloomTabs:${projectId}`) ?? "[]");
+    } catch {
+      ids = [];
+    }
+    tabs = ids.filter((id) => alive.includes(id)).slice(0, TABS);
+    usedAt = new Map(tabs.map((id, i) => [id, -i]));
+  }
+
+  function addTab(id: number) {
+    usedAt.set(id, Date.now());
+    if (tabs.includes(id)) return;
+    let next = [...tabs, id];
+    if (next.length > TABS) {
+      const stalest = next.filter((t) => t !== id).sort((a, b) => (usedAt.get(a) ?? 0) - (usedAt.get(b) ?? 0))[0];
+      next = next.filter((t) => t !== stalest);
+    }
+    tabs = next;
+    saveTabs();
+  }
+
+  async function closeTab(id: number) {
+    tabs = tabs.filter((t) => t !== id);
+    usedAt.delete(id);
+    saveTabs();
+    if (doc?.id === id) await closeGloom();
+  }
+
+  async function goTab(id: number) {
+    if (doc?.id === id) return showGloom();
+    hubPage = false;
+    await openGloom(id);
+  }
+
+  /** A tab's name: the open gloom's live title, else the Hub's. */
+  function tabOf(id: number): { title: string; kind: string } {
+    if (doc?.id === id) return { title: doc.title, kind: doc.kind };
+    const g = hubData.glooms.find((x) => x.id === id);
+    return { title: g?.title ?? "", kind: g?.kind ?? "text" };
+  }
+
   function adoptDoc(d: Doc) {
+    addTab(d.id);
     doc = d;
     markdown = d.markdown;
     diagramJson = d.diagram;
@@ -849,6 +920,10 @@
    */
   function onDocDeleted(id: number) {
     void loadGlooms();
+    if (tabs.includes(id)) {
+      tabs = tabs.filter((t) => t !== id);
+      saveTabs();
+    }
     if (doc?.id !== id) return;
     if (timer) clearTimeout(timer);
     doc = null;
@@ -890,15 +965,6 @@
       error = clean(e);
     }
   }
-
-  /**
-   * A text gloom still holding only its invitation: one paragraph of nothing but
-   * emphasis — the same structural test the arrival nudge uses, so it stops
-   * matching at the first word you write.
-   */
-  const untouchedText = $derived(
-    !!doc && doc.kind === "text" && (!markdown.trim() || /^_[^\n]*_$/.test(markdown.trim())),
-  );
 
   // ---- autosave -----------------------------------------------------------
 
@@ -999,6 +1065,15 @@
 
   /** What a shortcut did, for a moment under the band — see `keyhint`. */
   const hint = (keys: string[], label: string, muted = false) => keyhint.show(keys, label, muted);
+
+  // ⌘+ / ⌘− / ⌘0: the text size of the pane you last clicked in — the same
+  // stores the panes' A−/A+ move. Plain, not $state: only the key handler reads it.
+  const codeFont = fontSize("codeFontSize", 12.5);
+  const docFont = fontSize("docFontSize", 14);
+  let fontPane: "code" | "doc" = "doc";
+  const notePane = (e: PointerEvent) => {
+    fontPane = (e.target as HTMLElement | null)?.closest(".codewrap") ? "code" : "doc";
+  };
   const shortTitle = (t: string) => (t.length > 40 ? t.slice(0, 39) + "…" : t);
 
   function onKeydown(e: KeyboardEvent) {
@@ -1100,6 +1175,16 @@
     // The file tree: Cmd+B, the sidebar toggle of VS Code, Zed and Sublime, so the
     // hand already knows it. It was Cmd+Backslash, which nobody's hand knew. In the note
     // editor (a plain textarea) ⌘B means nothing, so no text command is lost.
+    if (meta && !e.altKey && (key === "=" || key === "+" || key === "-" || key === "0")) {
+      e.preventDefault();
+      const f = fontPane === "code" ? codeFont : docFont;
+      if (key === "0") f.reset();
+      else f.set(f.value + (key === "-" ? -0.5 : 0.5));
+      const keys = ["⌘", key === "=" ? "+" : key === "-" ? "−" : key];
+      hint(keys, `${fontPane === "code" ? "Code" : "Text"} ${f.value}px${key === "0" ? " · reset" : ""}`);
+      return;
+    }
+
     if (meta && key === "b" && !e.shiftKey) {
       e.preventDefault();
       toggleSide();
@@ -1235,11 +1320,7 @@
           <button class="gtag add" onclick={() => (tagging = true)} title="Add a tag">+</button>
         {/if}
       </span>
-      {#if untouchedText}
-        <!-- While nothing is written, the other type is one click away; the
-             offer leaves with the first word. -->
-        <button class="swapkind" onclick={swapKind}>Rather draw it? Make this a diagram</button>
-      {/if}
+
     </div>
   {/if}
 {/snippet}
@@ -1288,7 +1369,7 @@
   {/if}
 {/snippet}
 
-<svelte:window onkeydown={onKeydown} />
+<svelte:window onkeydown={onKeydown} onpointerdown={notePane} />
 
 <div class="app">
   <!-- Row 1: the window's own chrome. Draggable, and kept nearly empty — it
@@ -1308,7 +1389,12 @@
   {#if project}
     <!-- Row 2: the project, and the ways around it. -->
     <div class="apphead">
-      <button class="btn home" onclick={goHome} title="Back to your projects">← Home</button>
+      <!-- Not while you are IN a gloom: one click from the Hub, it was clicked by
+           accident on the way there. On the Hub it is back — a gloom left open
+           behind the Hub is not where you are. -->
+      {#if !doc || hubFull}
+        <button class="btn home" onclick={goHome} title="Back to your projects">← Home</button>
+      {/if}
       <span class="proj" title={project.path}>{project.name}</span>
       {#if liveBranch}
         <!-- The working tree's branch, live. A label: nothing is pinned to it,
@@ -1460,25 +1546,25 @@
             <span class="tw">Hub</span>
             <kbd>⌘1</kbd>
           </button>
-          {#if doc}
-            <span class="gtabdoc" class:on={!hubFull && !(paneSide === "woop" && !readingNow)}>
-              <button class="gtabopen" onclick={showGloom} title="{doc.title || 'Your gloom'} (⌘3)">
+          {#each tabs as id (id)}
+            {@const t = tabOf(id)}
+            {@const here = doc?.id === id}
+            <span class="gtabdoc" class:on={here && !hubFull && !(paneSide === "woop" && !readingNow)} class:open={here}>
+              <button class="gtabopen" onclick={() => void goTab(id)} title="{t.title || 'Unnamed gloom'}{here ? ' (⌘3)' : ''}">
                 <svg viewBox="0 0 16 12" aria-hidden="true">
-                  {#if isDiagram}
+                  {#if t.kind === "diagram"}
                     <rect x="5" y=".75" width="6" height="3.5" rx="1" /><rect x=".75" y="7.75" width="6" height="3.5" rx="1" />
                     <rect x="9.25" y="7.75" width="6" height="3.5" rx="1" /><path d="M8 4.25 L3.75 7.75 M8 4.25 L12.25 7.75" />
                   {:else}
                     <path d="M1 1.5h12M1 5.5h9M1 9.5h11" />
                   {/if}
                 </svg>
-                <span class="tn">{doc.title || "Unnamed gloom"}</span>
-                <kbd>⌘3</kbd>
+                <span class="tn">{t.title || "Unnamed gloom"}</span>
+                {#if here}<kbd>⌘3</kbd>{/if}
               </button>
-              <!-- Closing is a place now: with the Woop the file's own, closing a
-                   gloom leaves you Wooping, which is somewhere worth going. -->
-              <button class="gtabx" onclick={() => void closeGloom()} title="Close this gloom">×</button>
+              <button class="gtabx" onclick={() => void closeTab(id)} title="Close this tab">×</button>
             </span>
-          {/if}
+          {/each}
 
           <span class="spacer"></span>
 
@@ -1637,6 +1723,8 @@
             onrefs={(paths) => (referenced = paths)}
             onreading={(on) => (readingNow = on)}
             onside={(v) => (paneSide = v)}
+            {index}
+            onneed={(p) => void loadFile(p).catch(() => null)}
             explore={exploreSections}
             titlebar={gloomTitle}
             canvas={isDiagram ? gloomCanvas : undefined}
@@ -1902,20 +1990,6 @@
 
   /* An unnamed gloom from before names were required: greyed, because the
      placeholder is not something you decided. */
-  .swapkind {
-    margin-left: auto;
-    font: 11.5px var(--sans);
-    color: var(--gloom-deep);
-    background: transparent;
-    border: 1px dashed color-mix(in srgb, var(--gloom-deep) 45%, transparent);
-    border-radius: 6px;
-    padding: 3px 10px;
-    cursor: pointer;
-  }
-  .swapkind:hover {
-    background: color-mix(in srgb, var(--gloom-deep) 8%, transparent);
-    border-style: solid;
-  }
   .gtitle.unnamed .gname {
     color: var(--fg-faint);
     font-style: italic;
@@ -2732,9 +2806,11 @@
     color: var(--gloom-bg);
     background: var(--gloom);
   }
+  /* Three can share the band: they give way before the band does. */
   .gtabdoc {
-    max-width: 340px;
-    min-width: 0;
+    flex: 0 1 auto;
+    max-width: 240px;
+    min-width: 84px;
   }
   .gtabopen,
   .gtabx {

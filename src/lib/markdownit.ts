@@ -64,8 +64,13 @@ export function createMarkdownIt(
   md.renderer.rules.fence = (tokens, idx, opts, env, self) => {
     const t = tokens[idx];
     const info = t.info.trim().split(/\s+/);
-    if (info[0] !== "query") return defaultFence(tokens, idx, opts, env, self);
     const [from, to] = t.map ?? [0, 0];
+    // A ```diagram fence holds a diagram's canvas as JSON (`diagram.ts` owns the
+    // shape) — a diagram among the prose, mounted like a query.
+    if (info[0] === "diagram") {
+      return `<div class="gd" data-json="${escapeHtml(t.content.trim())}" data-from="${from}" data-to="${to}"></div>`;
+    }
+    if (info[0] !== "query") return defaultFence(tokens, idx, opts, env, self);
     const form = info[1] === "graph" ? "graph" : "list";
     return (
       `<div class="gq" data-q="${escapeHtml(t.content.replace(/\n$/, ""))}" data-form="${form}"` +

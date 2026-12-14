@@ -1,22 +1,20 @@
 <script lang="ts">
-  // ⌘N / + New Gloom — the name first, then what kind of gloom it is.
+  // ⌘N / + New Gloom — the name, and nothing else.
   //
   // A gloom used to start unnamed, with its name selected in the band, so
   // skipping it cost one key. In use, skipping is what happened: the Hub filled
   // with "Unnamed gloom", an index entry that says nothing. Nothing is created
   // until there is a name, so cancelling leaves nothing behind.
   //
-  // The type — text or diagram — is asked here too, and made cheap rather than
-  // removed (`mockup/diagrams.html`): the name stays the first thing and the real
-  // decision; the type you used last is preselected, so the common case is still
-  // name, ↵; ↑/↓ switch it without leaving the field; the button says what it
-  // will make. And while a gloom is still empty it offers the other type, so a
-  // wrong pick here costs one click later.
+  // It asked the TYPE too — text or diagram, two cards with a picture each — and
+  // that was cut once a note could hold diagrams (and queries) among its prose:
+  // a gloom is a note, and what goes in it is decided while writing it, not
+  // before. Diagram glooms made before that still open as they were.
   //
   // Started from a selection (*Write about this* / *Draw this* in the code pane)
-  // it is `seed`ed: the action already picked the type and the first reference
-  // is already in it, so the only question left is the name — and a suggestion
-  // from the reference is offered, taken if you just press ↵.
+  // it is `seed`ed: the first reference is already in it — as a line of the
+  // note, or as the first node of a diagram in it — so the only question left is
+  // the name, and a suggestion from the reference is taken if you press ↵.
   import type { GloomKind } from "$lib/ipc";
 
   let {
@@ -24,26 +22,14 @@
     onclose,
     seed = null,
   }: {
-    oncreate: (title: string, kind: GloomKind) => Promise<void> | void;
+    oncreate: (title: string) => Promise<void> | void;
     onclose: () => void;
     seed?: { ref: string; label: string; kind: GloomKind } | null;
   } = $props();
 
-  const KEY = "gloomKind";
-  function lastKind(): GloomKind {
-    try {
-      return localStorage.getItem(KEY) === "diagram" ? "diagram" : "text";
-    } catch {
-      return "text";
-    }
-  }
-
   let title = $state("");
   let busy = $state(false);
   let input = $state<HTMLInputElement | null>(null);
-  const last = lastKind();
-  // svelte-ignore state_referenced_locally
-  let kind = $state<GloomKind>(seed?.kind ?? last);
   /** From a selection, a name to accept with ↵: `How Billing.charge works`. */
   const suggestion = $derived(seed ? `How ${seed.label.split(":")[0]} works` : "");
   const name = $derived(title.trim() || suggestion);
@@ -57,20 +43,10 @@
     if (!ok || busy) return;
     busy = true;
     try {
-      try {
-        localStorage.setItem(KEY, kind);
-      } catch {
-        /* remembered next time if storage comes back */
-      }
-      await oncreate(name, kind);
+      await oncreate(name);
     } finally {
       busy = false;
     }
-  }
-
-  function pick(k: GloomKind) {
-    kind = k;
-    input?.focus();
   }
 </script>
 
@@ -99,12 +75,6 @@
           e.preventDefault();
           onclose();
         }
-        // The name is one line, so ↑/↓ are free: they choose the type
-        // without leaving the field.
-        if (!seed && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
-          e.preventDefault();
-          kind = kind === "text" ? "diagram" : "text";
-        }
         // The shell's window keys must not see what is typed here.
         e.stopPropagation();
       }}
@@ -112,67 +82,14 @@
 
     {#if seed}
       <p class="seed">
-        A {seed.kind === "diagram" ? "diagram" : "text gloom"}, starting with <code>{seed.label}</code>
+        Starting with <code>{seed.label}</code>{seed.kind === "diagram" ? " in a diagram" : ""}
       </p>
-    {:else}
-    <div class="kinds" role="radiogroup" aria-label="What kind of gloom">
-      <button
-        type="button"
-        role="radio"
-        aria-checked={kind === "text"}
-        class="kind"
-        class:on={kind === "text"}
-        onclick={() => pick("text")}
-        ondblclick={() => void submit()}
-      >
-        <!-- The picture is what you will get, not an icon for it. -->
-        <span class="pic" aria-hidden="true">
-          <svg viewBox="0 0 200 64">
-            <g stroke="var(--gloom-dim)" stroke-width="3" stroke-linecap="round" opacity="0.7">
-              <line x1="22" y1="16" x2="150" y2="16" /><line x1="22" y1="28" x2="60" y2="28" />
-              <line x1="112" y1="28" x2="170" y2="28" /><line x1="22" y1="40" x2="134" y2="40" />
-              <line x1="22" y1="52" x2="96" y2="52" />
-            </g>
-            <rect x="64" y="23" width="44" height="10" rx="3" fill="var(--gloom)" opacity="0.85" />
-          </svg>
-        </span>
-        <b>Text</b>
-        <span class="d">Write what you find. ▷ Gloom walks the code in the order you wrote it.</span>
-        {#if last === "text"}<span class="last">last used</span>{/if}
-      </button>
-      <button
-        type="button"
-        role="radio"
-        aria-checked={kind === "diagram"}
-        class="kind"
-        class:on={kind === "diagram"}
-        onclick={() => pick("diagram")}
-        ondblclick={() => void submit()}
-      >
-        <span class="pic" aria-hidden="true">
-          <svg viewBox="0 0 200 64">
-            <g fill="none" stroke="var(--gloom-dim)" stroke-width="1.6">
-              <path d="M100 19 C100 28 60 28 60 37" /><path d="M100 19 C100 28 140 28 140 37" />
-            </g>
-            <rect x="76" y="7" width="48" height="12" rx="3" fill="none" stroke="var(--gloom)" stroke-width="1.6" />
-            <rect x="36" y="37" width="48" height="12" rx="3" fill="none" stroke="var(--gloom-dim)" stroke-width="1.6" />
-            <rect x="116" y="37" width="48" height="12" rx="3" fill="var(--gloom)" opacity="0.85" />
-            <rect x="166" y="8" width="26" height="16" rx="1" fill="var(--gloom-dim)" opacity="0.35" />
-          </svg>
-        </span>
-        <b>Diagram</b>
-        <span class="d">Place the code you find and connect it. Every node opens its code.</span>
-        {#if last === "diagram"}<span class="last">last used</span>{/if}
-      </button>
-    </div>
     {/if}
 
     <div class="row">
-      <span class="keys">{seed ? "↵ create · esc cancel" : "↑↓ type · ↵ create · esc cancel"}</span>
+      <span class="keys">↵ create · esc cancel</span>
       <button type="button" class="cancel" onclick={onclose}>Cancel</button>
-      <button type="submit" class="go" disabled={!ok || busy}>
-        {kind === "diagram" ? "Create diagram" : "Create text gloom"}
-      </button>
+      <button type="submit" class="go" disabled={!ok || busy}>Create gloom</button>
     </div>
   </form>
 </div>
@@ -239,68 +156,6 @@
     padding: 1px 6px;
     border-radius: 4px;
   }
-  .kinds {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 10px;
-    margin: 12px 0 8px;
-  }
-  .kind {
-    position: relative;
-    display: flex;
-    flex-direction: column;
-    text-align: left;
-    font: inherit;
-    color: var(--gloom-ink);
-    background: color-mix(in srgb, var(--gloom-ink) 4%, transparent);
-    border: 1px solid color-mix(in srgb, var(--gloom-ink) 14%, transparent);
-    border-radius: 9px;
-    padding: 10px 12px 11px;
-    cursor: pointer;
-    transition:
-      border-color 0.15s ease,
-      background 0.15s ease;
-  }
-  .kind:hover {
-    border-color: color-mix(in srgb, var(--gloom-ink) 32%, transparent);
-  }
-  .kind.on {
-    border-color: var(--gloom);
-    background: color-mix(in srgb, var(--gloom) 11%, transparent);
-  }
-  .pic {
-    display: block;
-    height: 64px;
-    border-radius: 6px;
-    background: color-mix(in srgb, var(--gloom-ink) 6%, transparent);
-    margin-bottom: 8px;
-    overflow: hidden;
-  }
-  .pic svg {
-    display: block;
-    width: 100%;
-    height: 100%;
-  }
-  .kind b {
-    font-family: var(--serif);
-    font-size: 15px;
-    margin-bottom: 3px;
-  }
-  .kind .d {
-    font-size: 11px;
-    line-height: 1.45;
-    color: var(--gloom-dim);
-  }
-  .last {
-    position: absolute;
-    top: 8px;
-    right: 9px;
-    font-size: 9px;
-    font-weight: 600;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--gloom-dim);
-  }
   .row {
     display: flex;
     align-items: center;
@@ -334,10 +189,5 @@
   .go:disabled {
     opacity: 0.4;
     cursor: default;
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .kind {
-      transition: none;
-    }
   }
 </style>

@@ -1,6 +1,9 @@
 <script lang="ts">
   import { mount, tick, unmount, untrack } from "svelte";
   import QueryCell from "$lib/components/QueryCell.svelte";
+  import DiagramBlock from "$lib/components/DiagramBlock.svelte";
+  import { diagramFence, emptyDiagram, parseDiagram, serializeDiagram } from "$lib/diagram";
+  import type { IndexedModule } from "$lib/ipc";
   import type { Span } from "$lib/stores/focus.svelte";
   import { createMarkdownIt } from "$lib/markdownit";
   import { locate } from "$lib/select";
@@ -30,6 +33,8 @@
     opened = 0,
     gloom = true,
     canvas,
+    index = [],
+    onneed,
   }: {
     markdown: string;
     /** Which gloom this is, so the split can be remembered per gloom. */
@@ -113,6 +118,10 @@
      * stepper stand down, and ⌘R / ⌘E do nothing. The Woop is unchanged.
      */
     canvas?: import("svelte").Snippet;
+    /** The project's modules and their files — a diagram block's picker offers them. */
+    index?: IndexedModule[];
+    /** Read this file, so a diagram block's picker can offer its functions. */
+    onneed?: (path: string) => void;
   } = $props();
 
   /**
@@ -538,6 +547,10 @@
   }
 
   async function onKey(e: KeyboardEvent) {
+    if (e.key === "Escape" && removing) {
+      removing = null;
+      return;
+    }
     if (e.key === "Escape" && choosing) {
       choosing = null;
       return;
@@ -1290,41 +1303,35 @@
   // matched by the query they hold, so a pin or a half-typed query survives the
   // note re-rendering around it (which a reference into another file does).
 
-  type Cell = { comp: ReturnType<typeof mount>; committed: string; index: number };
+  // A ```diagram fence is the same idea with a canvas in it (DiagramBlock): a
+  // diagram among the prose, references and queries, stored as its JSON.
+  type Kind = "query" | "diagram";
+  type Cell = { comp: ReturnType<typeof mount>; kind: Kind; committed: string; index: number };
   // Bookkeeping only this code reads — plain, never $state.
   const cells = new Map<HTMLElement, Cell>();
   /** A `+ Woop` just inserted at this source line: mount it focused. */
   let pendingFocus: number | null = null;
+  /** The diagram block last clicked into — where *Add to "…"* puts a reference. */
+  let lastDiagram: HTMLElement | null = null;
 
   function placeQueries() {
     if (!container) return;
-    const slots = [...container.querySelectorAll<HTMLElement>(".gq")];
+    const slots = [...container.querySelectorAll<HTMLElement>(".gq, .gd")];
     const used = new Set<HTMLElement>();
     const free = (h: HTMLElement) => !used.has(h);
     slots.forEach((slot, i) => {
-      const q = slot.dataset.q ?? "";
-      const hosts = [...cells.keys()].filter(free);
+      const kind: Kind = slot.classList.contains("gd") ? "diagram" : "query";
+      const content = (kind === "diagram" ? slot.dataset.json : slot.dataset.q) ?? "";
+      const hosts = [...cells.keys()].filter((h) => free(h) && cells.get(h)!.kind === kind);
       let host =
-        hosts.find((h) => cells.get(h)!.committed === q && cells.get(h)!.index === i) ??
-        hosts.find((h) => cells.get(h)!.committed === q);
+        hosts.find((h) => cells.get(h)!.committed === content && cells.get(h)!.index === i) ??
+        hosts.find((h) => cells.get(h)!.committed === content);
       if (!host) {
         const h = document.createElement("div");
-        h.className = "gqhost";
+        h.className = kind === "diagram" ? "gdhost" : "gqhost";
         slot.appendChild(h);
-        const auto = pendingFocus !== null && Number(slot.dataset.from) === pendingFocus;
-        if (auto) pendingFocus = null;
-        const comp = mount(QueryCell, {
-          target: h,
-          props: {
-            query: q,
-            form: slot.dataset.form === "graph" ? "graph" : "list",
-            autofocus: auto,
-            onchange: (nq: string, form: "list" | "graph") => rewriteQuery(h, nq, form),
-            onremove: () => removeQuery(h),
-            onopen: openQueryAt,
-          },
-        });
-        cells.set(h, { comp, committed: q, index: i });
+        const comp = kind === "diagram" ? mountDiagram(h, content) : mountQuery(h, slot, content);
+        cells.set(h, { comp, kind, committed: content, index: i });
         host = h;
       }
       cells.get(host)!.index = i;
@@ -1335,7 +1342,110 @@
       if (used.has(h)) continue;
       void unmount(cell.comp);
       cells.delete(h);
+      if (lastDiagram === h) lastDiagram = null;
     }
+  }
+
+  function mountQuery(h: HTMLElement, slot: HTMLElement, q: string) {
+    const auto = pendingFocus !== null && Number(slot.dataset.from) === pendingFocus;
+    if (auto) pendingFocus = null;
+    return mount(QueryCell, {
+      target: h,
+      props: {
+        query: q,
+        form: slot.dataset.form === "graph" ? "graph" : "list",
+        autofocus: auto,
+        onchange: (nq: string, form: "list" | "graph") => rewriteQuery(h, nq, form),
+        onremove: () => askRemove(h),
+        onopen: openQueryAt,
+      },
+    });
+  }
+
+  /** The note's own files, modules and names — getters, so the canvas follows them. */
+  function mountDiagram(h: HTMLElement, json: string) {
+    h.addEventListener("pointerdown", () => (lastDiagram = h));
+    return mount(DiagramBlock, {
+      target: h,
+      props: {
+        json,
+        get title() {
+          return title;
+        },
+        get files() {
+          return files;
+        },
+        get known() {
+          return known;
+        },
+        get labels() {
+          return labels;
+        },
+        get index() {
+          return index;
+        },
+        get current() {
+          return current;
+        },
+        onchange: (j: string) => rewriteDiagram(h, j),
+        onremove: () => askRemove(h),
+        onshowfile: (p: string) => switchIfNeeded(p),
+        onneed: (p: string) => onneed?.(p),
+      },
+    });
+  }
+
+  /**
+   * `×` on a query or a diagram asks first: it takes the block out of the note,
+   * and the note has no undo past the editor's. An empty one — a query with
+   * nothing typed, a canvas with nothing on it — goes without asking: there is
+   * nothing to lose, and a question about nothing is one more click for nothing.
+   */
+  let removing = $state<{ host: HTMLElement; kind: Kind; what: string } | null>(null);
+  function askRemove(host: HTMLElement) {
+    const cell = cells.get(host);
+    if (!cell) return;
+    const empty = cell.kind === "query" ? !cell.committed.trim() : parseDiagramCount(cell.committed) === 0;
+    if (empty) return removeQuery(host);
+    const what =
+      cell.kind === "query"
+        ? cell.committed.split("\n").map((l) => l.trim()).join(" ")
+        : `${parseDiagramCount(cell.committed)} node${parseDiagramCount(cell.committed) === 1 ? "" : "s"}`;
+    removing = { host, kind: cell.kind, what };
+  }
+  function confirmRemove() {
+    if (removing) removeQuery(removing.host);
+    removing = null;
+  }
+  const parseDiagramCount = (json: string) => parseDiagram(json).nodes.length;
+
+  /** On <body>, so the pane's own transforms and clipping cannot touch the dialog. */
+  function portal(node: HTMLElement) {
+    document.body.appendChild(node);
+    return { destroy: () => node.remove() };
+  }
+
+  /** A diagram changed: rewrite exactly its fence. */
+  function rewriteDiagram(host: HTMLElement, json: string) {
+    const at = fenceOf(host);
+    const cell = cells.get(host);
+    if (!at || !cell) return;
+    cell.committed = json;
+    const lines = markdown.split("\n");
+    lines.splice(at[0], at[1] - at[0], ...diagramFence(json));
+    markdown = lines.join("\n");
+  }
+
+  /**
+   * *Add to "…"* from the code pane, in a note: into the diagram block last
+   * clicked into, if there is one on the page. False when there is none, and
+   * the reference goes into the text as before.
+   */
+  export function addToDiagram(ref: string): boolean {
+    const cell = lastDiagram && cells.get(lastDiagram);
+    if (!cell || !lastDiagram?.isConnected) return false;
+    (cell.comp as { addRef?: (r: string) => void }).addRef?.(ref);
+    return true;
   }
 
   // After every render. Reads `html`; writes the DOM and plain bookkeeping only.
@@ -1351,7 +1461,7 @@
 
   /** The fence a host sits in, as source lines `[from, to)`. */
   function fenceOf(host: HTMLElement): [number, number] | null {
-    const slot = host.closest<HTMLElement>(".gq");
+    const slot = host.closest<HTMLElement>(".gq, .gd");
     if (!slot) return null;
     return [Number(slot.dataset.from), Number(slot.dataset.to)];
   }
@@ -1378,15 +1488,16 @@
     markdown = lines.join("\n");
   }
 
-  /** `+ Woop`: an empty fence after source line `line`, mounted focused. */
-  function addQuery(line: number) {
+  /** `+ Woop` / `+ Diagram`: an empty fence after source line `line`. A query mounts focused. */
+  function addQuery(line: number, kind: Kind = "query") {
     const lines = markdown.split("\n");
     while (lines.length && lines[lines.length - 1].trim() === "" && line >= lines.length) lines.pop();
     const at = Math.min(line, lines.length);
     const before = at > 0 && lines[at - 1].trim() !== "" ? [""] : [];
     const after = at < lines.length && lines[at].trim() !== "" ? [""] : [];
-    lines.splice(at, 0, ...before, "```query", "```", ...after);
-    pendingFocus = at + before.length;
+    const fence = kind === "diagram" ? diagramFence(serializeDiagram(emptyDiagram())) : ["```query", "```"];
+    lines.splice(at, 0, ...before, ...fence, ...after);
+    if (kind === "query") pendingFocus = at + before.length;
     markdown = lines.join("\n");
     plusAt = null;
   }
@@ -1408,9 +1519,9 @@
   function onNoteMove(e: MouseEvent) {
     if (!container || !body || reading || editing) return;
     let el = e.target as HTMLElement | null;
-    if (el?.closest(".addq")) return;
+    if (el?.closest(".adds")) return;
     while (el && el.parentElement !== container) el = el.parentElement;
-    const to = el?.dataset.to ?? el?.closest<HTMLElement>(".gq")?.dataset.to;
+    const to = el?.dataset.to ?? el?.closest<HTMLElement>(".gq, .gd")?.dataset.to;
     if (!el || to === undefined) return;
     // After the last block, the end's own `+ Woop` is already there — one, not two.
     if (el === container.lastElementChild) return void (plusAt = null);
@@ -1586,11 +1697,42 @@
       </div>
       {#if gloom && !reading && !canvas}
         {#if plusAt}
-          <button class="addq" style:top="{plusAt.top}px" onclick={() => plusAt && addQuery(plusAt.line)} title="Ask the code a question here — Gloom-lang">+ Woop</button>
+          {@const line = plusAt.line}
+          <div class="adds" style:top="{plusAt.top}px">
+            <button class="addq" onclick={() => addQuery(line)} title="Ask the code a question here — Gloom-lang">+ Woop</button>
+            <button class="addq" onclick={() => addQuery(line, "diagram")} title="Draw a diagram here">+ Diagram</button>
+          </div>
         {/if}
-        <button class="addq end" onclick={() => addQuery(Infinity)} title="Ask the code a question — Gloom-lang">+ Woop</button>
+        <div class="adds end">
+          <button class="addq" onclick={() => addQuery(Infinity)} title="Ask the code a question — Gloom-lang">+ Woop</button>
+          <button class="addq" onclick={() => addQuery(Infinity, "diagram")} title="Draw a diagram">+ Diagram</button>
+        </div>
       {/if}
       <div class="reading-tail" bind:this={tailEl}></div>
+      {#if removing}
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+        <div
+          class="confirm"
+          use:portal
+          onclick={(e) => e.target === e.currentTarget && (removing = null)}
+          onkeydown={(e) => e.key === "Escape" && (e.stopPropagation(), (removing = null))}
+        >
+          <div class="cbox" role="alertdialog" aria-label="Remove this {removing.kind === 'query' ? 'Woop' : 'diagram'}?">
+            <p class="ct">Remove this {removing.kind === "query" ? "Woop" : "diagram"}?</p>
+            <p class="cw"><code>{removing.what}</code></p>
+            <p class="cs">
+              {removing.kind === "query"
+                ? "The question goes from the note. The code is not touched — a query never holds any."
+                : "Its nodes, notes and lines go from the note. The code is not touched."}
+            </p>
+            <div class="cb">
+              <button onclick={() => (removing = null)}>Keep it</button>
+              <!-- svelte-ignore a11y_autofocus -->
+              <button class="danger" onclick={confirmRemove} autofocus>Remove</button>
+            </div>
+          </div>
+        </div>
+      {/if}
       {#if choosing}
         <div class="choose" style:left="{choosing.x}px" style:top="{choosing.y}px">
           <p>
@@ -1837,12 +1979,32 @@
     overscroll-behavior: contain;
     background: color-mix(in srgb, var(--read) 9%, var(--doc-bg));
   }
-  /* `+ Woop`: a pill on the line between two blocks, and one at the end. */
-  .addq {
+  /* `+ Woop` and `+ Diagram`: a pair of pills on the line between two blocks,
+     and one pair at the end. */
+  .adds {
     position: absolute;
     left: 50%;
     z-index: 4;
+    display: flex;
+    gap: 6px;
     transform: translate(-50%, -50%);
+  }
+  /* Right after the last block — the note's own bottom room moves below them,
+     or they sat a screen-edge away from what they add to. */
+  .adds.end {
+    position: static;
+    transform: none;
+    justify-content: center;
+    margin: 4px 30px 40px;
+    opacity: 0.75;
+  }
+  .doc:not(.reading):has(+ .adds.end) {
+    padding-bottom: 6px;
+  }
+  .adds.end:hover {
+    opacity: 1;
+  }
+  .addq {
     padding: 1px 10px;
     border: 1px solid color-mix(in srgb, var(--ask) 45%, var(--doc-line));
     border-radius: 999px;
@@ -1852,17 +2014,65 @@
     font-weight: 600;
     cursor: pointer;
   }
-  .addq.end {
-    position: static;
-    transform: none;
-    display: block;
-    width: fit-content;
-    margin: 14px auto 0;
-    opacity: 0.75;
-  }
   .addq:hover {
-    opacity: 1;
     background: color-mix(in srgb, var(--ask) 8%, var(--doc-bg));
+  }
+
+  .confirm {
+    position: fixed;
+    inset: 0;
+    z-index: 80;
+    display: grid;
+    place-items: center;
+    background: rgba(10, 14, 18, 0.38);
+  }
+  .cbox {
+    width: min(420px, calc(100vw - 32px));
+    padding: 16px 18px 14px;
+    border-radius: 12px;
+    background: var(--bg);
+    color: var(--fg);
+    box-shadow: 0 24px 60px rgba(10, 12, 16, 0.35);
+    font-size: 13px;
+  }
+  .cbox p {
+    margin: 0 0 8px;
+  }
+  .ct {
+    font-weight: 600;
+    font-size: 14px;
+  }
+  .cw code {
+    display: block;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--bg-inset);
+    font: 12px var(--mono);
+    overflow-wrap: anywhere;
+  }
+  .cs {
+    color: var(--fg-dim);
+  }
+  .cb {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 12px;
+  }
+  .cb button {
+    padding: 5px 12px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--bg-raised);
+    color: var(--fg);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .cb .danger {
+    border-color: transparent;
+    background: var(--priv);
+    color: #fff;
+    font-weight: 600;
   }
   .noteregion {
     flex: 1;
