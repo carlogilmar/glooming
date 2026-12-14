@@ -1293,7 +1293,7 @@
   type Cell = { comp: ReturnType<typeof mount>; committed: string; index: number };
   // Bookkeeping only this code reads — plain, never $state.
   const cells = new Map<HTMLElement, Cell>();
-  /** A `+ Query` just inserted at this source line: mount it focused. */
+  /** A `+ Woop` just inserted at this source line: mount it focused. */
   let pendingFocus: number | null = null;
 
   function placeQueries() {
@@ -1378,7 +1378,7 @@
     markdown = lines.join("\n");
   }
 
-  /** `+ Query`: an empty fence after source line `line`, mounted focused. */
+  /** `+ Woop`: an empty fence after source line `line`, mounted focused. */
   function addQuery(line: number) {
     const lines = markdown.split("\n");
     while (lines.length && lines[lines.length - 1].trim() === "" && line >= lines.length) lines.pop();
@@ -1399,7 +1399,7 @@
   }
 
   /**
-   * `+ Query` follows the pointer down the note: under the top-level block it is
+   * `+ Woop` follows the pointer down the note: under the top-level block it is
    * over, between it and the next. One floating button rather than a gap after
    * every block, because the note's HTML is markdown-it's and owns its children.
    */
@@ -1412,7 +1412,7 @@
     while (el && el.parentElement !== container) el = el.parentElement;
     const to = el?.dataset.to ?? el?.closest<HTMLElement>(".gq")?.dataset.to;
     if (!el || to === undefined) return;
-    // After the last block, the end's own `+ Query` is already there — one, not two.
+    // After the last block, the end's own `+ Woop` is already there — one, not two.
     if (el === container.lastElementChild) return void (plusAt = null);
     const r = el.getBoundingClientRect(), b = body.getBoundingClientRect();
     plusAt = { top: r.bottom - b.top + body.scrollTop - 2, line: Number(to) };
@@ -1586,9 +1586,9 @@
       </div>
       {#if gloom && !reading && !canvas}
         {#if plusAt}
-          <button class="addq" style:top="{plusAt.top}px" onclick={() => plusAt && addQuery(plusAt.line)} title="Ask the code a question here">+ Query</button>
+          <button class="addq" style:top="{plusAt.top}px" onclick={() => plusAt && addQuery(plusAt.line)} title="Ask the code a question here — Gloom-lang">+ Woop</button>
         {/if}
-        <button class="addq end" onclick={() => addQuery(Infinity)} title="Ask the code a question">+ Query</button>
+        <button class="addq end" onclick={() => addQuery(Infinity)} title="Ask the code a question — Gloom-lang">+ Woop</button>
       {/if}
       <div class="reading-tail" bind:this={tailEl}></div>
       {#if choosing}
@@ -1837,7 +1837,7 @@
     overscroll-behavior: contain;
     background: color-mix(in srgb, var(--read) 9%, var(--doc-bg));
   }
-  /* `+ Query`: a pill on the line between two blocks, and one at the end. */
+  /* `+ Woop`: a pill on the line between two blocks, and one at the end. */
   .addq {
     position: absolute;
     left: 50%;

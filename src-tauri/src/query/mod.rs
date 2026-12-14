@@ -131,18 +131,20 @@ impl Step {
 pub const STEPS: &[Step] = &[
     Step { name: "called_by", takes: &[Takes::Ref, Takes::Functions, Takes::Modules], gives: Gives::Kind(Kind::Sites),
         doc: "every call into it — depth: N follows the callers' callers", ex: "MyApp.Billing.charge/2 |> called_by(depth: 3)", arg: Some("depth: N"), optional: true },
-    Step { name: "calls", takes: &[Takes::Ref, Takes::Functions], gives: Gives::Kind(Kind::Sites),
-        doc: "everything it calls — depth: N keeps going", ex: "MyApp.Checkout.complete/1 |> calls()", arg: Some("depth: N"), optional: true },
+    // `reaches`, not `calls`: beside `called_by` the two read as one thing, and
+    // "reach" is already the Woop's word for exactly this picture. Not
+    // `internal_calls` — the answer goes out to other modules too. `calls` is
+    // gone, not aliased: one name per thing.
+    Step { name: "reaches", takes: &[Takes::Ref, Takes::Functions], gives: Gives::Kind(Kind::Sites),
+        doc: "everything it calls, here and in other modules — the Woop's reach; depth: N keeps going", ex: "MyApp.Checkout.complete/1 |> reaches()", arg: Some("depth: N"), optional: true },
     Step { name: "used_by", takes: &[Takes::Modref], gives: Gives::Kind(Kind::Modules),
         doc: "modules that `use` it or declare it as @behaviour", ex: "Oban.Worker |> used_by()", arg: None, optional: false },
+    Step { name: "functions", takes: &[Takes::Modref, Takes::Sites, Takes::Modules], gives: Gives::Kind(Kind::Functions),
+        doc: "a module's functions, public and private — or the functions call sites are in; named: filters", ex: "MyApp.Billing |> functions(named: \"mark_*\")", arg: Some("named: \"…\""), optional: true },
+    Step { name: "modules", takes: &[Takes::Sites, Takes::Functions], gives: Gives::Kind(Kind::Modules),
+        doc: "the modules they are in; named: filters", ex: "MyApp.Repo |> called_by() |> modules()", arg: Some("named: \"…\""), optional: true },
     Step { name: "within", takes: &[Takes::Sites, Takes::Modules, Takes::Functions], gives: Gives::Same,
         doc: "only what is inside one part of the app", ex: "… |> within(MyAppWeb)", arg: Some("part"), optional: false },
-    Step { name: "named", takes: &[Takes::Modules, Takes::Functions], gives: Gives::Same,
-        doc: "names matching; * is a wildcard", ex: "… |> named(\"handle_*\")", arg: Some("text"), optional: false },
-    Step { name: "modules", takes: &[Takes::Sites, Takes::Functions], gives: Gives::Kind(Kind::Modules),
-        doc: "the modules they are in", ex: "MyApp.Repo |> called_by() |> modules()", arg: None, optional: false },
-    Step { name: "functions", takes: &[Takes::Sites, Takes::Modules], gives: Gives::Kind(Kind::Functions),
-        doc: "the functions they are in", ex: "MyApp.Repo |> called_by() |> functions()", arg: None, optional: false },
     Step { name: "expect_none", takes: &[Takes::Sites, Takes::Modules, Takes::Functions], gives: Gives::Kind(Kind::Verdict),
         doc: "a claim: this should find nothing", ex: "… |> expect_none()", arg: None, optional: false },
 ];
@@ -155,12 +157,41 @@ pub struct Source {
 }
 
 pub const SOURCES: &[Source] = &[
-    Source { name: "functions", gives: Kind::Functions, doc: "every function in the project", ex: "functions() |> named(\"perform\")" },
-    Source { name: "modules", gives: Kind::Modules, doc: "every module in the project", ex: "modules() |> within(MyApp.Workers)" },
+    Source { name: "functions", gives: Kind::Functions, doc: "functions anywhere in the project, by name", ex: "functions(named: \"handle_*\")" },
+    Source { name: "modules", gives: Kind::Modules, doc: "modules anywhere in the project, by name", ex: "modules(named: \"*Controller\")" },
 ];
 
 pub fn step(name: &str) -> Option<&'static Step> {
     STEPS.iter().find(|s| s.name == name)
+}
+
+/// `named: "handle_*"` — the option `functions(…)` and `modules(…)` take, as
+/// sources and as steps. It was a step of its own (`|> named(…)`), which read as
+/// one more thing to do where it is a narrowing of the one being done.
+fn named_of(arg: &str, name: &str) -> Result<Option<String>, String> {
+    if arg.is_empty() {
+        return Ok(None);
+    }
+    arg.strip_prefix("named:")
+        .map(str::trim)
+        .and_then(|a| a.strip_prefix('"'))
+        .and_then(|a| a.strip_suffix('"'))
+        .map(|p| Some(p.to_string()))
+        .ok_or_else(|| format!("`{name}()` takes nothing, or `named: \"handle_*\"`."))
+}
+
+fn fn_item(m: &ProjectModel, module: &str, f: &FnLite) -> Option<Item> {
+    let (file, _) = m.module(module)?;
+    Some(Item::Fn(FnItem {
+        module: module.to_string(),
+        path: file.path.clone(),
+        rel: file.rel.clone(),
+        name: f.name.clone(),
+        arity: f.arity,
+        line: f.line,
+        end: f.end,
+        private: f.private,
+    }))
 }
 
 pub fn source(name: &str) -> Option<&'static Source> {
@@ -239,7 +270,7 @@ pub struct Site {
     /// The function the call is written in.
     pub caller: Option<FnAt>,
     pub target: Target,
-    /// From `calls()`: the interesting end is the target, not the caller.
+    /// From `reaches()`: the interesting end is the target, not the caller.
     pub out: bool,
     pub hop: u8,
 }
@@ -479,8 +510,7 @@ pub fn kind_of(m: &ProjectModel, text: &str) -> Option<Kind> {
     let parts = split_pipe(text);
     let src = parts[0].1.trim();
     let mut kind = match split_call(src) {
-        Some((name, "")) => source(name)?.gives,
-        Some(_) => return None,
+        Some((name, _)) => source(name)?.gives,
         None => {
             let r = resolve_ref(m, src).ok()?;
             if r.fun.is_some() { Kind::Fnref } else { Kind::Modref }
@@ -703,7 +733,7 @@ fn apply_step(m: &ProjectModel, name: &str, arg: &str, cur: &Val) -> Result<(Val
             let d = depth_of(arg, name)?;
             (Val::Many(Kind::Sites, called_by(m, cur, d)), d)
         }
-        "calls" => {
+        "reaches" => {
             let d = depth_of(arg, name)?;
             (Val::Many(Kind::Sites, calls(m, cur, d)?), d)
         }
@@ -724,17 +754,8 @@ fn apply_step(m: &ProjectModel, name: &str, arg: &str, cur: &Val) -> Result<(Val
             let scope = resolve_scope(m, arg)?;
             (Val::Many(cur.kind(), items.into_iter().filter(|i| in_scope(i.module(), &scope)).collect()), 1)
         }
-        "named" => {
-            let Some(pat) = arg.strip_prefix('"').and_then(|a| a.strip_suffix('"')) else {
-                return Err("`named()` takes a name in quotes — `named(\"handle_*\")`.".into());
-            };
-            let keep = |i: &Item| match i {
-                Item::Fn(f) => glob(pat, &f.name),
-                other => glob(pat, other.module().rsplit('.').next().unwrap_or("")),
-            };
-            (Val::Many(cur.kind(), items.into_iter().filter(keep).collect()), 1)
-        }
         "modules" => {
+            let named = named_of(arg, name)?;
             let sites = cur.kind() == Kind::Sites;
             let mut order: Vec<String> = Vec::new();
             let mut by: BTreeMap<String, ModItem> = BTreeMap::new();
@@ -753,18 +774,30 @@ fn apply_step(m: &ProjectModel, name: &str, arg: &str, cur: &Val) -> Result<(Val
                     *c += 1;
                 }
             }
-            (Val::Many(Kind::Modules, order.into_iter().filter_map(|k| by.remove(&k)).map(Item::Module).collect()), 1)
+            let keep = |i: &ModItem| named.as_ref().is_none_or(|p| glob(p, i.module.rsplit('.').next().unwrap_or("")));
+            (Val::Many(Kind::Modules, order.into_iter().filter_map(|k| by.remove(&k)).filter(keep).map(Item::Module).collect()), 1)
         }
         "functions" => {
+            let named = named_of(arg, name)?;
             let mut seen = BTreeSet::new();
             let mut out = Vec::new();
             let mut push = |module: &str, f: &FnLite| {
+                if named.as_ref().is_some_and(|p| !glob(p, &f.name)) {
+                    return;
+                }
                 if seen.insert(format!("{module}.{}/{}", f.name, f.arity)) {
-                    if let Some((file, _)) = m.module(module) {
-                        out.push(Item::Fn(FnItem { module: module.to_string(), path: file.path.clone(), rel: file.rel.clone(), name: f.name.clone(), arity: f.arity, line: f.line, end: f.end, private: f.private }));
-                    }
+                    out.extend(fn_item(m, module, f));
                 }
             };
+            // One module: its functions, in source order — the Woop's surface.
+            if let Val::One(r) = cur {
+                if !m.in_project(&r.module) {
+                    return Err(format!("`{}` is not in this project, so its functions cannot be read.", r.module));
+                }
+                for f in m.fns.get(&r.module).into_iter().flatten() {
+                    push(&r.module, f);
+                }
+            }
             for i in &items {
                 match i {
                     Item::Site(s) => {
@@ -809,7 +842,7 @@ pub fn run(m: &ProjectModel, text: &str) -> Answer {
         a
     };
     if text.trim().is_empty() {
-        return fail(answer, err(text, 0, 0, "Start with a module or a function — or `functions()` / `modules()` for the whole project.".into()));
+        return fail(answer, err(text, 0, 0, "Start with a module or a function — or `functions(named: \"…\")` / `modules(named: \"…\")` to find one.".into()));
     }
     let parts = split_pipe(text);
     let (at, seg) = parts[0];
@@ -817,9 +850,17 @@ pub fn run(m: &ProjectModel, text: &str) -> Answer {
     let span = (at + seg.find(src).unwrap_or(0), at + seg.find(src).unwrap_or(0) + src.len());
 
     let mut cur = match split_call(src) {
-        Some((name, "")) if source(name).is_some() => {
+        Some((name, arg)) if source(name).is_some() => {
             let s = source(name).expect("checked");
-            let items = if s.gives == Kind::Functions {
+            let named = match named_of(arg, name) {
+                Ok(n) => n,
+                Err(e) => return fail(answer, err(text, span.0, span.1, e)),
+            };
+            // Every function in the codebase answers nothing in particular.
+            if s.gives == Kind::Functions && named.is_none() {
+                return fail(answer, err(text, span.0, span.1, "`functions()` would list the whole project — narrow it with `functions(named: \"handle_*\")`, or start from a module: `MyApp.Billing |> functions()`.".into()));
+            }
+            let items: Vec<Item> = if s.gives == Kind::Functions {
                 m.modules()
                     .flat_map(|(f, module)| {
                         module.functions.iter().map(move |x| {
@@ -841,10 +882,15 @@ pub fn run(m: &ProjectModel, text: &str) -> Answer {
                     .map(|(f, module)| Item::Module(ModItem { module: module.name.clone(), path: f.path.clone(), rel: f.rel.clone(), line: module.line, how: None, count: None }))
                     .collect()
             };
-            Val::Many(s.gives, items)
+            let keep = |i: &Item| match (i, &named) {
+                (_, None) => true,
+                (Item::Fn(f), Some(p)) => glob(p, &f.name),
+                (other, Some(p)) => glob(p, other.module().rsplit('.').next().unwrap_or("")),
+            };
+            Val::Many(s.gives, items.into_iter().filter(keep).collect())
         }
         _ if src.is_empty() => {
-            return fail(answer, err(text, 0, 0, "Start with a module or a function — or `functions()` / `modules()` for the whole project.".into()))
+            return fail(answer, err(text, 0, 0, "Start with a module or a function — or `functions(named: \"…\")` / `modules(named: \"…\")` to find one.".into()))
         }
         _ => match resolve_ref(m, src) {
             Ok(r) => {
@@ -886,8 +932,16 @@ pub fn run(m: &ProjectModel, text: &str) -> Answer {
             };
             return fail(answer, err(text, span.0, span.1, msg));
         };
+        if name == "named" {
+            return fail(answer, err(text, span.0, span.1, "`named` is an option now — `functions(named: \"handle_*\")`, `modules(named: \"*Controller\")`.".into()));
+        }
         let Some(st) = step(name) else {
-            let near = STEPS.iter().find(|s| s.name.starts_with(&name[..name.len().min(4)]) || name.starts_with(s.name));
+            // `calls` was `reaches`'s first name; say which, rather than guess `called_by`.
+            let near = if name == "calls" {
+                step("reaches")
+            } else {
+                STEPS.iter().find(|s| s.name.starts_with(&name[..name.len().min(4)]) || name.starts_with(s.name))
+            };
             let msg = match near {
                 Some(n) => format!("No step `{name}()` — did you mean `{}()`?", n.name),
                 None => format!("No step `{name}()`. Press ? for the list."),
@@ -901,7 +955,7 @@ pub fn run(m: &ProjectModel, text: &str) -> Answer {
         }
         match apply_step(m, name, arg, &cur) {
             Ok((next, d)) => {
-                if matches!(name, "called_by" | "calls") {
+                if matches!(name, "called_by" | "reaches") {
                     answer.depth = d;
                 }
                 cur = next;

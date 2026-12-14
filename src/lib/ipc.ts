@@ -397,7 +397,7 @@ export interface QSite {
     line: number | null;
     end: number | null;
   };
-  /** From `calls()`: the interesting end is the target. */
+  /** From `reaches()`: the interesting end is the target. */
   out: boolean;
   hop: number;
 }

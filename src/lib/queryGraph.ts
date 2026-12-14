@@ -3,7 +3,7 @@
 // The graph is **the Woop's reach diagram, asked a question** (`deps.ts`,
 // `mockup/deps.html`): boundaries with their functions inside, and only the lines
 // that pierce them. `called_by()` is every calling module reaching the one thing
-// on the right; `calls()` is exactly the Woop's picture of one function. A
+// on the right; `reaches()` is exactly the Woop's picture of one function. A
 // `depth:` answer unrolls into one column per hop, calls always running left to
 // right. `mockup/ask.html` is the contract.
 //
@@ -125,7 +125,7 @@ const shortId = (labels: Labels, id: string) => {
 /**
  * `depth: N` as a tree, so the chain survives: each function under the one it
  * leads to. For `called_by()` the root is the thing asked about and its callers
- * hang below; for `calls()` the root is the caller. A flat list with "hop 2"
+ * hang below; for `reaches()` the root is the caller. A flat list with "hop 2"
  * tags lost exactly what a deep query is for — that renew_due calls renew,
  * which calls charge. A chain that comes back on itself is drawn once.
  */
@@ -181,7 +181,7 @@ export function treeRows(items: QItem[], labels: Labels): Row[] {
  * per function, ordered by the barycentre of its callers so lines stay parallel.
  */
 export function reachSvg(items: QItem[], origin: QOrigin, labels: Labels, fresh: Set<string>): string {
-  type R = { key: string; label: string; line: number; at: number; isNew: boolean; y: number };
+  type R = { key: string; label: string; line: number; at: number; isNew: boolean; y: number; title?: string };
   const groups = new Map<string, Map<string, R>>();
   const targets = new Map<string, Set<string>>();
   const inkOf = new Map<string, Ink>();
@@ -200,7 +200,8 @@ export function reachSvg(items: QItem[], origin: QOrigin, labels: Labels, fresh:
     targets.set(module, t);
     inkOf.set(module, ink);
   };
-  const originFn = origin.fun ? `${origin.fun}${origin.arity != null ? `/${origin.arity}` : ""}` : "*";
+  // A whole module asked about is met at its name, not at a `*` row under it.
+  const originFn = origin.fun ? `${origin.fun}${origin.arity != null ? `/${origin.arity}` : ""}` : "";
   items.forEach((it, at) => {
     const isNew = fresh.has(keyOf(it));
     if (it.kind === "site") {
@@ -209,12 +210,19 @@ export function reachSvg(items: QItem[], origin: QOrigin, labels: Labels, fresh:
       const r = row(it.module, callerKey, it.caller ? `${it.caller.name}/${it.caller.arity}` : "(module body)", it.caller?.line ?? it.line, at, isNew);
       target(it.target.module, fn, it.target.ink);
       edges.push({ from: r, to: `${it.target.module}.${fn}`, ink: it.target.ink });
+    } else if (it.kind === "module" && it.how) {
+      // `used_by()`: the module IS the node — its name, not the word "use" — and
+      // the line meets the module it is built on, not a "use" row beneath it.
+      // How it is built on it (`use`, `@behaviour`) is in the tooltip.
+      const r = row(it.module, it.module, L(labels, it.module), it.line, at, isNew);
+      r.title = `${it.module} — ${it.how}, line ${it.line}`;
+      target(origin.module, "", origin.ink);
+      edges.push({ from: r, to: `${origin.module}.`, ink: origin.ink });
     } else if (it.kind === "module") {
-      const label = it.count != null ? `${it.count} call${it.count === 1 ? "" : "s"}` : (it.how ?? "—");
+      const label = it.count != null ? `${it.count} call${it.count === 1 ? "" : "s"}` : "—";
       const r = row(it.module, it.module, label, it.line, at, isNew);
-      const fn = it.how ?? originFn;
-      target(origin.module, fn, origin.ink);
-      edges.push({ from: r, to: `${origin.module}.${fn}`, ink: origin.ink });
+      target(origin.module, originFn, origin.ink);
+      edges.push({ from: r, to: `${origin.module}.${originFn}`, ink: origin.ink });
     }
   });
 
@@ -237,16 +245,19 @@ export function reachSvg(items: QItem[], origin: QOrigin, labels: Labels, fresh:
       return { module, fns: [...fns].sort(), bary: ys.reduce((a, b) => a + b, 0) / Math.max(ys.length, 1), y: 0 };
     })
     .sort((a, b) => a.bary - b.bary);
-  const rightH = right.reduce((h, d) => h + 22 + d.fns.length * 19 + 16, 0) - 16;
+  const rightH = right.reduce((h, d) => h + 22 + d.fns.filter((f) => f).length * 19 + 16, 0) - 16;
   const H = Math.max(leftH, rightH) + 24;
   const parts: string[] = [];
   let y = 12 + (H - 24 - leftH) / 2;
   for (const g of left) {
     const boxY = y + 24, boxH = g.rows.length * PITCH + 14;
-    parts.push(
-      `<rect class="bound" x="${BX}" y="${boxY}" width="${BW}" height="${boxH}" rx="10"/>`,
-      `<text class="bound-label" x="${BX + 14}" y="${boxY - 8}"><title>${esc(g.module)}</title>${esc(fit(L(labels, g.module), BW - 20, 8.4))}</text>`,
-    );
+    // A box whose one row is the module itself needs no label over it saying so.
+    const self = g.rows.every((r) => r.key === g.module && r.title);
+    parts.push(`<rect class="bound" x="${BX}" y="${boxY}" width="${BW}" height="${boxH}" rx="10"/>`);
+    if (!self)
+      parts.push(
+        `<text class="bound-label" x="${BX + 14}" y="${boxY - 8}"><title>${esc(g.module)}</title>${esc(fit(L(labels, g.module), BW - 20, 8.4))}</text>`,
+      );
     g.rows.forEach((r, i) => (r.y = boxY + 7 + i * PITCH + PITCH / 2));
     y = boxY + boxH + 14;
   }
@@ -256,6 +267,11 @@ export function reachSvg(items: QItem[], origin: QOrigin, labels: Labels, fresh:
     d.y = y;
     y += 22;
     for (const f of d.fns) {
+      // "" is the module itself: its dot sits on its name.
+      if (!f) {
+        dotY.set(`${d.module}.`, d.y);
+        continue;
+      }
       dotY.set(`${d.module}.${f}`, y);
       y += 19;
     }
@@ -274,17 +290,26 @@ export function reachSvg(items: QItem[], origin: QOrigin, labels: Labels, fresh:
       parts.push(
         `<g class="fn${r.isNew ? " new" : ""}" data-k="${r.at}" data-node="${esc(r.key)}" role="button" tabindex="0">`,
         `<rect class="fn-hit" x="${BX + 6}" y="${r.y - 13}" width="${BW - 12}" height="26" rx="5"/>`,
-        `<text class="fn-name" x="${BX + 18}" y="${r.y + 4}"><title>${esc(r.label)}</title>${esc(fit(r.label, BW - 64, 7.6))}</text>`,
+        `<text class="fn-name" x="${BX + 18}" y="${r.y + 4}"><title>${esc(r.title ?? r.label)}</title>${esc(fit(r.label, BW - 64, 7.6))}</text>`,
         `<text class="fn-line" x="${BX + BW - 18}" y="${r.y + 4}" text-anchor="end">${r.line}</text></g>`,
         `<circle class="pierce" cx="${x1}" cy="${r.y}" r="3.5"/>`,
       );
   for (const d of right) {
     const ink = inkOf.get(d.module) ?? "lib", shown = fit(L(labels, d.module), W - OUT_X - 70, 7.3);
-    parts.push(
+    const name = [
       `<text class="mod-name ${ink}" x="${OUT_X}" y="${d.y + 4}"><title>${esc(d.module)}</title>${esc(shown)}</text>`,
       `<text class="mod-kind" x="${OUT_X + shown.length * 7.3 + 12}" y="${d.y + 4}">${KIND_WORD[ink]}</text>`,
-    );
-    for (const f of d.fns) {
+    ];
+    if (d.fns.includes(""))
+      parts.push(
+        `<g class="rfn" data-node="${esc(`${d.module}.`)}" data-mod="${esc(d.module)}" data-f="" role="button" tabindex="0">`,
+        `<rect class="rfn-hit" x="${DOT_X - 8}" y="${d.y - 11}" width="${W - DOT_X}" height="22" rx="5"/>`,
+        `<circle class="dot ${ink}" cx="${DOT_X}" cy="${d.y}" r="3"/>`,
+        ...name,
+        `</g>`,
+      );
+    else parts.push(...name);
+    for (const f of d.fns.filter((x) => x)) {
       const yy = dotY.get(`${d.module}.${f}`) ?? 0;
       parts.push(
         `<g class="rfn" data-node="${esc(`${d.module}.${f}`)}" data-mod="${esc(d.module)}" data-f="${esc(f)}" role="button" tabindex="0">`,
@@ -301,7 +326,7 @@ export function reachSvg(items: QItem[], origin: QOrigin, labels: Labels, fresh:
  * `depth: N` — the reach diagram, unrolled: one column per hop, boundaries in
  * each, calls running left to right. For `called_by()` the thing asked about is
  * the rightmost column and its callers' callers walk out to the left; for
- * `calls()` it is the leftmost.
+ * `reaches()` it is the leftmost.
  */
 export function chainSvg(items: QItem[], labels: Labels, fresh: Set<string>): string {
   const sites = items.filter((i): i is QSite => i.kind === "site" && !!i.caller);

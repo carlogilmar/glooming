@@ -1682,13 +1682,15 @@ project, and answers with code you can click:
 
 ```
 MyApp.Billing.charge/2 |> called_by(depth: 3)
+MyApp.Checkout.complete/1 |> reaches()
+MyApp.Billing |> functions()
 Oban.Worker |> used_by()
 MyApp.Repo |> called_by() |> within(MyAppWeb) |> expect_none()
-functions() |> named("handle_*")
+functions(named: "handle_*")
 ```
 
-A thing, then steps, joined by Elixir's pipe. Eight steps — `called_by`,
-`calls`, `used_by`, `within`, `named`, `modules`, `functions`, `expect_none` —
+A thing, then steps, joined by Elixir's pipe. Seven steps — `called_by`,
+`reaches`, `used_by`, `functions`, `modules`, `within`, `expect_none` —
 and every value has a **kind** (a function, a module, call sites, modules,
 functions, a verdict), so completion after `|>` offers only the steps that take
 what is flowing, and an error says which step did not fit and why. **The
@@ -1697,11 +1699,23 @@ else: the editor's colours, its completion, the `?` card and the answers all com
 from there. The mockup kept them in JS, and the card, the completion and the
 errors had to agree by hand.
 
-**`called_by`, not `callers`.** Beside `calls` the two differed by two letters
-and read as one thing. Each now reads as a sentence with its subject on the
-left, and `called_by` matches `used_by`. The English phrases (`callers of X`)
-came first and were cut: every combination was a phrase to invent, where a pipe
-composes.
+**`called_by`, not `callers`; `reaches`, not `calls`.** `callers` and `calls`
+differed by two letters and read as one thing. `called_by` matches `used_by`;
+`reaches` is the Woop's own word for that picture — not `internal_calls`, since
+the answer goes out to other modules too. `calls()` is gone, not aliased — one
+name per thing — and says *did you mean `reaches()`?* The English phrases (`callers of X`) came first and were cut:
+every combination was a phrase to invent, where a pipe composes.
+
+**`named:` is an option, not a step.** `functions(named: "handle_*")` and
+`modules(named: "*Controller")` find things anywhere in the project, and the same
+option narrows them as steps (`MyApp.Billing |> functions(named: "mark_*")`).
+`|> named(…)` read as one more thing to do where it narrows the thing being done,
+and `functions()` alone listed the whole codebase, which answers nothing; it
+says so if you write it. **`Mod |> functions()`** is the module's functions,
+drawn as the Woop's surface is — two columns, public and private, a table each
+(name and line) — so a module looks the same wherever it is asked about. Completion offers what fits the
+kind at the caret — a function gets `called_by` and `reaches`, a module those
+plus `used_by` and `functions`.
 
 **The project model** (`model.rs`) is every Elixir file outside the tests,
 parsed, in memory, beside the index (which stays names only). Measured: 78,005
@@ -1735,12 +1749,15 @@ every render and **moves** the live ones into the new mount points rather than
 remounting them (a sole `{@html}` owns its parent's children, so every render
 wipes them out of the DOM), matched by the query they hold — a pin or a
 half-typed query survives the note re-rendering around it. Running a query or
-switching its form rewrites exactly its fence's lines. **`+ Query`** follows the
-pointer down the note, under the block it is over (blocks carry `data-to`, their
+switching its form rewrites exactly its fence's lines. **`+ Woop`** (the section's
+name in the note — the activity it is) follows the pointer down the note, under the block it is over (blocks carry `data-to`, their
 last source line), and one sits at the end.
 
 **The section**: ▶, an editor, `?`, `×`; under it one line — the count, `● live`
-or *edited — ▶ to run*, List / Graph. The editor is a textarea over a mirror (the
+or *edited — ▶ to run*, List / Graph. **⌘R runs** while you type in it (read
+mode's key, which a query being written has no use for), and ⌘↵. Clicking a row
+opens its code **and copies its full name** — a list is where the next query
+starts — said on the row, *copied*, not in a toast. The editor is a textarea over a mirror (the
 `/` menu's trick): names as badges, steps in `--ask`, unknowns with an amber wavy
 underline. A query typed in it stops its keys from reaching the note, whose
 Enter and Space mean "select this". The repeated query in the strip (a chip per
@@ -1762,8 +1779,9 @@ while `▷ Gloom` runs. Walking into each answer was built in the mockup — a d
 one in execution order — and cut: a query is clicked, not read, and walking it
 turned interactive data into a slideshow.
 
-**`?`** lists every step, lit where it fits the caret, and links to the
-**guide** — eight recipes, a question beside the query that answers it. A longer
+**`?`** lists every step — what it works on, what it gives, one example — lit
+where it fits the caret; a click outside or esc closes it, like any popover. It
+links to the **guide**: recipes, a question beside the query that answers it. A longer
 guide was written and cut: too much to read; the recipes were what got used.
 
 ### Seven keys, and `?` lists only them

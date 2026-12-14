@@ -73,7 +73,7 @@ export function createMarkdownIt(
     );
   };
 
-  // Every top-level block knows its source lines, so `+ Query` lands in the
+  // Every top-level block knows its source lines, so `+ Woop` lands in the
   // markdown right after the block it was offered under.
   md.core.ruler.push("source_lines", (state) => {
     for (const t of state.tokens) {

@@ -146,8 +146,10 @@ pub fn analyze(m: &ProjectModel, text: &str, cursor16: usize) -> Analysis {
                 back: 0,
             });
         }
-    } else if tail.ends_with("named(") {
-        options.push(Option_ { head: "A name".into(), label: "\"…\"".into(), insert: "\"\"".into(), hint: "* is a wildcard".into(), ty: None, reopen: false, back: 1 });
+    } else if tail.ends_with("functions(") || tail.ends_with("modules(") {
+        options.push(Option_ { head: "Narrow it".into(), label: "named: \"…\"".into(), insert: "named: \"\"".into(), hint: "by name; * is a wildcard".into(), ty: None, reopen: false, back: 1 });
+    } else if tail.ends_with("called_by(") || tail.ends_with("reaches(") {
+        options.push(Option_ { head: "Go further".into(), label: "depth: 3".into(), insert: "depth: 3".into(), hint: "follow this many hops".into(), ty: None, reopen: false, back: 0 });
     } else if let Some(upto) = tail.strip_suffix("|>") {
         let kind = kind_of(m, upto);
         for s in STEPS.iter().filter(|s| s.name.starts_with(&lw) && kind.is_none_or(|k| s.fits(k))) {
@@ -206,14 +208,15 @@ pub fn analyze(m: &ProjectModel, text: &str, cursor16: usize) -> Analysis {
                 });
             }
             for s in SOURCES.iter().filter(|s| lw.is_empty() || s.name.starts_with(&lw)) {
+                // Found by name — the caret lands between the quotes.
                 options.push(Option_ {
-                    head: "The whole project".into(),
-                    label: format!("{}()", s.name),
-                    insert: format!("{}() |> ", s.name),
+                    head: "Find by name".into(),
+                    label: format!("{}(named: \"…\")", s.name),
+                    insert: format!("{}(named: \"\")", s.name),
                     hint: s.doc.into(),
                     ty: Some(s.gives.short().into()),
-                    reopen: true,
-                    back: 0,
+                    reopen: false,
+                    back: 2,
                 });
             }
         }

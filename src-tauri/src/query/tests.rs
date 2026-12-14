@@ -86,7 +86,7 @@ fn who_calls_charge_three_hops_out() {
 fn what_complete_calls() {
     let (_d, m) = shop(false);
     assert_eq!(
-        ask(&m, "MyApp.Checkout.complete/1 |> calls()"),
+        ask(&m, "MyApp.Checkout.complete/1 |> reaches()"),
         sorted(&[
             "MyApp.Orders.invoice_for/1 @my_app/checkout.ex:5",
             "MyApp.Billing.charge/2 @my_app/checkout.ex:7",
@@ -99,7 +99,7 @@ fn what_complete_calls() {
 fn what_the_renewal_job_calls_all_the_way_down() {
     let (_d, m) = shop(false);
     assert_eq!(
-        ask(&m, "MyApp.Workers.RenewalCron.perform/1 |> calls(depth: 3)"),
+        ask(&m, "MyApp.Workers.RenewalCron.perform/1 |> reaches(depth: 3)"),
         sorted(&[
             "MyApp.Subscriptions.Scheduler.renew_due/1 @my_app/workers/renewal_cron.ex:7",
             "DateTime.utc_now/0 @my_app/workers/renewal_cron.ex:7",
@@ -131,7 +131,7 @@ fn the_whole_project_narrowed() {
         ask(&m, "modules() |> within(MyApp.Workers)"),
         sorted(&["MyApp.Workers.RenewalCron", "MyApp.Workers.RetryCharge", "MyApp.Workers.SendReceipt"])
     );
-    assert_eq!(ask(&m, "functions() |> named(\"mark_*\")"), sorted(&["MyApp.Billing.mark_paid/2", "MyApp.Orders.mark_complete/2"]));
+    assert_eq!(ask(&m, "functions(named: \"mark_*\")"), sorted(&["MyApp.Billing.mark_paid/2", "MyApp.Orders.mark_complete/2"]));
 }
 
 #[test]
@@ -189,8 +189,10 @@ fn errors_say_what_went_wrong() {
     assert_eq!(error(&m, "Biling.charge |> called_by()"), "No module `Biling` in this project, or called by it.");
     assert_eq!(
         error(&m, "MyApp.Billing.charge/2 |> called_by() |> named(\"x\")"),
-        "`named()` takes modules or functions — here it gets call sites from `called_by()`."
+        "`named` is an option now — `functions(named: \"handle_*\")`, `modules(named: \"*Controller\")`."
     );
+    assert!(error(&m, "functions()").starts_with("`functions()` would list the whole project"));
+    assert_eq!(error(&m, "MyApp.Billing |> functions(x)"), "`functions()` takes nothing, or `named: \"handle_*\"`.");
     assert_eq!(error(&m, "MyApp.Billing.charge/2 |> called_by(depth: x)"), "`called_by()` takes nothing, or `depth: 3` — how many hops to follow.");
     assert_eq!(error(&m, "MyApp.Billing.charge/2 |> "), "A `|>` with no step after it.");
     let e = run(&m, "MyApp.Billing.charge/2 |> callers()").error.unwrap();
@@ -211,7 +213,8 @@ fn kinds_flow_statically() {
     let (_d, m) = shop(false);
     assert_eq!(kind_of(&m, "MyApp.Repo |> called_by() "), Some(Kind::Sites));
     assert_eq!(kind_of(&m, "Oban.Worker"), Some(Kind::Modref));
-    assert_eq!(kind_of(&m, "functions() |> named(\"x\")"), Some(Kind::Functions));
+    assert_eq!(kind_of(&m, "functions(named: \"x\")"), Some(Kind::Functions));
+    assert_eq!(kind_of(&m, "MyApp.Billing |> functions()"), Some(Kind::Functions));
     assert_eq!(kind_of(&m, "MyApp.Repo |> used_by()"), Some(Kind::Modules));
 }
 
@@ -219,8 +222,11 @@ fn kinds_flow_statically() {
 fn completion_offers_what_fits() {
     let (_d, m) = shop(false);
     let labels = |t: &str| analyze(&m, t, t.encode_utf16().count()).options.iter().map(|o| o.label.clone()).collect::<Vec<_>>();
-    assert_eq!(labels("MyApp.Billing.charge/2 |> "), vec!["called_by()", "calls()"]);
-    assert_eq!(labels("MyApp.Repo |> called_by() |> "), vec!["within(…)", "modules()", "functions()", "expect_none()"]);
+    // A function gets what a function can do; a module, what a module can.
+    assert_eq!(labels("MyApp.Billing.charge/2 |> "), vec!["called_by()", "reaches()"]);
+    assert_eq!(labels("Oban.Worker |> "), vec!["called_by()", "reaches()", "used_by()", "functions()"]);
+    assert_eq!(labels("MyApp.Repo |> called_by() |> "), vec!["functions()", "modules()", "within(…)", "expect_none()"]);
+    assert_eq!(labels("MyApp.Billing |> functions("), vec!["named: \"…\""]);
     assert_eq!(labels("Oban.Worker |> u"), vec!["used_by()"]);
     assert_eq!(labels("MyApp.Billing.ch"), vec!["Billing.charge/2"]);
     assert!(labels("Bill").contains(&"Billing".to_string()));
@@ -243,4 +249,30 @@ fn every_query_counts_what_it_could_not_see() {
     let (_d, m) = shop(false);
     let a = run(&m, "MyApp.Billing.charge/2 |> called_by()");
     assert_eq!((a.unfollowed, a.partial, a.skipped), (0, 0, 0));
+}
+
+#[test]
+fn a_modules_functions_public_and_private() {
+    let (_d, m) = shop(false);
+    let a = run(&m, "MyApp.Billing |> functions()");
+    let v: Vec<String> = a.items.iter().map(|i| match i {
+        Item::Fn(f) => format!("{}/{}{}", f.name, f.arity, if f.private { " (private)" } else { "" }),
+        _ => unreachable!(),
+    }).collect();
+    assert_eq!(v, vec!["charge/2", "mark_paid/2", "explain/1", "to_cents/1 (private)"]);
+    assert_eq!(ask(&m, "MyApp.Billing |> functions(named: \"mark_*\")"), sorted(&["MyApp.Billing.mark_paid/2"]));
+    assert_eq!(error(&m, "Oban.Worker |> functions()"), "`Oban.Worker` is not in this project, so its functions cannot be read.");
+}
+
+#[test]
+fn modules_and_functions_by_name_anywhere() {
+    let (_d, m) = shop(false);
+    assert_eq!(ask(&m, "modules(named: \"*Controller\")"), sorted(&["MyAppWeb.CheckoutController", "MyAppWeb.InvoiceController"]));
+    assert_eq!(ask(&m, "MyApp.Repo |> called_by() |> modules(named: \"R*\")"), sorted(&["MyApp.Workers.RetryCharge x1"]));
+}
+
+#[test]
+fn calls_is_gone_and_says_what_replaced_it() {
+    let (_d, m) = shop(false);
+    assert_eq!(error(&m, "MyApp.Checkout.complete/1 |> calls()"), "No step `calls()` — did you mean `reaches()`?");
 }

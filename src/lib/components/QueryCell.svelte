@@ -19,6 +19,7 @@
   import { focus, type Span } from "$lib/stores/focus.svelte";
   import { chainSvg, deep, fnId, keyOf, listRows, pinOf, reachSvg, through, treeRows, type Row } from "$lib/queryGraph";
   import GloomLangGuide from "$lib/components/GloomLangGuide.svelte";
+  import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 
   type Form = "list" | "graph";
 
@@ -258,6 +259,14 @@
   }
 
   function onKey(e: KeyboardEvent) {
+    // ⌘R runs while you are typing a query — read mode's key, which a query
+    // being written has no use for — and ⌘↵ as before.
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "r") {
+      e.preventDefault();
+      e.stopPropagation();
+      run();
+      return;
+    }
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       run();
@@ -292,6 +301,25 @@
   const many = $derived(answer?.kind === "sites" || answer?.kind === "modules" || answer?.kind === "functions");
   const graphable = $derived(!!answer?.origin && many && items.length > 0 && items[0].kind !== "fn");
   const rows = $derived<Row[]>(answer?.kind === "verdict" || !deep(items) ? listRows(items, labels) : treeRows(items, labels));
+  /**
+   * A module's functions, as the Woop's surface draws them: two columns, public
+   * and private, a table each — the name you scan and the line you go to, with
+   * tabular figures so the digits stack. Not grouped one under the other: side by
+   * side, the shape of the module (all public? mostly helpers?) is a glance.
+   * A list of functions from across the project stays one list.
+   */
+  type SurfaceRow = { r: Row; name: string; arity: string; line: number };
+  const surface = $derived.by(() => {
+    if (answer?.kind !== "functions" || !answer.origin || answer.origin.fun) return null;
+    const cols: { public: SurfaceRow[]; private: SurfaceRow[] } = { public: [], private: [] };
+    for (const r of rows) {
+      const it = r.at != null ? items[r.at] : null;
+      if (it?.kind !== "fn") continue;
+      cols[it.private ? "private" : "public"].push({ r, name: it.name, arity: `/${it.arity}`, line: it.line });
+    }
+    return cols;
+  });
+
   const svg = $derived(
     shape === "graph" && graphable && answer?.origin
       ? deep(items)
@@ -350,9 +378,37 @@
     if (o?.path && !o.fun) onopen(o.path, [], o.module);
   }
 
+  /**
+   * A row clicked: its code opens, and its full name is copied — a list of
+   * modules or functions is where the next query starts, so the name is ready to
+   * paste into it. Said on the row, briefly, not in a toast.
+   */
+  let copied = $state<string | null>(null);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
   function openRow(r: Row) {
     if (r.at != null) open(items[r.at]);
     else if (r.root) openId(`${r.root.module}.${r.root.fun}`);
+    void writeText(r.full).then(() => {
+      copied = r.key;
+      clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => (copied = null), 1400);
+    }).catch(() => {});
+  }
+
+  // The `?` card closes like any popover: a click outside it, or esc.
+  let helpEl = $state<HTMLDivElement | null>(null);
+  let helpBtn = $state<HTMLButtonElement | null>(null);
+  function onWindowDown(e: MouseEvent) {
+    if (!helpOpen) return;
+    const t = e.target as Node;
+    if (helpEl?.contains(t) || helpBtn?.contains(t)) return;
+    helpOpen = false;
+  }
+  function onWindowKey(e: KeyboardEvent) {
+    if (helpOpen && e.key === "Escape") {
+      e.stopPropagation();
+      helpOpen = false;
+    }
   }
 
   // ---- graph: hover traces, a click pins ------------------------------------
@@ -369,6 +425,9 @@
     if (!pin) return;
     if (n.dataset.k != null) open(items[Number(n.dataset.k)]);
     else if (n.dataset.mod && n.dataset.f) openId(`${n.dataset.mod}.${n.dataset.f}`);
+    // A module node (`used_by()`'s target): its file, when the project has it.
+    else if (n.dataset.mod && answer?.origin?.module === n.dataset.mod && answer.origin.path)
+      onopen(answer.origin.path, [], n.dataset.mod);
   }
 
   // Reads hover / pin / svg; writes classes on the drawn markup, never state.
@@ -399,6 +458,10 @@
   });
 
   // ---- the ? card ----------------------------------------------------------
+
+  const kindWords = (k: string) =>
+    ({ fnref: "a function", modref: "a module", sites: "call sites", modules: "modules", functions: "functions", verdict: "a verdict" })[k] ?? k;
+  const takesWord = (t: string) => ({ ref: "a function or module", module: "a module", sites: "call sites" })[t] ?? t;
 
   const fitsHere = (s: StepDoc) => {
     if (!kindAt || s.source) return false;
@@ -440,7 +503,7 @@
       ></textarea>
     </div>
     {#if !collapsed}
-      <button class="qbtn" onclick={() => (helpOpen = !helpOpen)} title="What can I write?">?</button>
+      <button class="qbtn" bind:this={helpBtn} onclick={() => (helpOpen = !helpOpen)} title="What can I write?">?</button>
       <button class="qbtn x" onclick={onremove} title="Remove this query">×</button>
     {/if}
   </div>
@@ -458,20 +521,26 @@
   {/if}
 
   {#if helpOpen && !collapsed}
-    <div class="help">
-      <h4>Start from</h4>
-      <div class="r"><b>MyApp.Billing.charge/2</b><span class="ty">a function</span><span class="d">a module or function by its full name — or the shortest unique part, as in prose</span></div>
-      {#each steps.filter((s) => s.source) as s (s.name)}
-        <div class="r"><b>{s.name}()</b><span class="ty">→ {s.gives}</span><span class="d">{s.doc}</span><code>{s.ex}</code></div>
-      {/each}
-      <h4>Then steps{kindAt ? ` — lit: what takes ${kindAt === "fnref" ? "a function" : kindAt === "modref" ? "a module" : kindAt}` : ""}</h4>
+    <div class="help" bind:this={helpEl}>
+      <p class="intro">
+        Start from a <b>module</b> or a <b>function</b> — its full name, or the shortest unique part, as in prose —
+        or find one with <code>functions(named: "…")</code> / <code>modules(named: "…")</code>. Then steps, joined by
+        <code>|&gt;</code>.
+      </p>
+      <h4>Steps{kindAt ? ` — lit: what fits ${kindWords(kindAt)}` : ""}</h4>
       {#each steps.filter((s) => !s.source) as s (s.name)}
         <div class="r" class:on={fitsHere(s)}>
-          <b>{s.name}({s.arg && !s.optional ? s.arg : ""})</b><span class="ty">{s.takes.join(" | ")} → {s.gives}</span><span class="d">{s.doc}</span><code>{s.ex}</code>
+          <div class="l1">
+            <b>{s.name}({s.arg && !s.optional ? s.arg : ""})</b>
+            <span class="on">on {s.takes.map(takesWord).join(", ")}</span>
+            <span class="gives">→ {s.gives}</span>
+          </div>
+          <div class="d">{s.doc}</div>
+          <code>{s.ex}</code>
         </div>
       {/each}
       <div class="tip">
-        <kbd>|&gt;</kbd> then completion offers only the steps that fit · <kbd>⌘↵</kbd> runs ·
+        <kbd>⌘R</kbd> or <kbd>⌘↵</kbd> runs · <kbd>esc</kbd> closes ·
         <button class="link" onclick={() => ((helpOpen = false), (guideOpen = true))}>The Gloom-lang guide →</button>
       </div>
     </div>
@@ -511,11 +580,34 @@
           {#each rows as r (r.key)}
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
             <div class="row" class:new={fresh.has(r.key)} onclick={() => openRow(r)}>
-              <span class="nm" title={r.full}>{r.name}</span><span class="wh" title={r.whereFull}>{r.where}</span>
+              <span class="nm" title="{r.full} — click to open and copy">{r.name}</span><span class="wh" title={r.whereFull}>{r.where}</span>
+              {#if copied === r.key}<span class="tag done">copied</span>{/if}
             </div>
           {/each}
         {:else if answer && !items.length}
           <div class="wait">Nothing.</div>
+        {:else if surface}
+          <div class="surface">
+            {#each [["public", surface.public], ["private", surface.private]] as const as [k, list] (k)}
+              <div class="col {k}">
+                <div class="clabel"><span class="bar"></span>{k}<span class="n">{list.length}</span></div>
+                {#if list.length}
+                  <table>
+                    <tbody>
+                      {#each list as f (f.r.key)}
+                        <tr class:new={fresh.has(f.r.key)} title="{f.r.full} — click to open and copy" onclick={() => openRow(f.r)}>
+                          <td>{f.name}<span class="ar">{f.arity}</span></td>
+                          <td class="ln">{copied === f.r.key ? "copied" : f.line}</td>
+                        </tr>
+                      {/each}
+                    </tbody>
+                  </table>
+                {:else}
+                  <p class="none">nothing {k} here</p>
+                {/if}
+              </div>
+            {/each}
+          </div>
         {:else if svg}
           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
           <div
@@ -531,7 +623,8 @@
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
             <div class="row" class:tree={!!r.branch || !!r.root} class:root={!!r.root} class:new={fresh.has(r.key)} onclick={() => openRow(r)}>
               {#if r.branch}<span class="br">{r.branch}</span>{/if}
-              <span class="nm" title={r.full}>{r.name}</span><span class="wh" title={r.whereFull}>{r.where}</span>{#if r.tag}<span class="tag">{r.tag}</span>{/if}
+              <span class="nm" title="{r.full} — click to open and copy">{r.name}</span><span class="wh" title={r.whereFull}>{r.where}</span>
+              {#if copied === r.key}<span class="tag done">copied</span>{:else if r.tag}<span class="tag">{r.tag}</span>{/if}
             </div>
           {/each}
         {/if}
@@ -540,6 +633,8 @@
     </div>
   {/if}
 </div>
+
+<svelte:window onmousedown={onWindowDown} onkeydown={onWindowKey} />
 
 {#if guideOpen}
   <GloomLangGuide onclose={() => (guideOpen = false)} />
@@ -796,46 +891,73 @@
     color: var(--ask);
   }
 
+  /* The card: one column of rows, each wrapping in itself — a two-column grid
+     broke the moment a step's example was longer than its column. */
   .help {
     position: absolute;
     right: 8px;
     top: 40px;
     z-index: 15;
-    width: 440px;
-    padding: 10px 0 8px;
+    width: min(460px, calc(100% - 16px));
+    max-height: 60vh;
+    overflow: auto;
+    padding: 8px 0;
     background: var(--bg);
     border: 1px solid var(--line);
     border-radius: 10px;
     box-shadow: 0 14px 40px rgba(10, 12, 16, 0.2);
     font-size: 12px;
+    line-height: 1.5;
+  }
+  .help .intro {
+    margin: 2px 14px 8px;
+    color: var(--fg-dim);
+  }
+  .help .intro code,
+  .help .r code {
+    font: 11px var(--mono);
+    overflow-wrap: anywhere;
+  }
+  .help .intro code {
+    padding: 0 3px;
+    border-radius: 3px;
+    background: var(--bg-inset);
   }
   .help h4 {
-    margin-top: 6px;
+    margin-top: 4px;
   }
   .help .r {
-    display: grid;
-    grid-template-columns: 128px 1fr;
-    gap: 2px 10px;
-    padding: 4px 14px;
+    padding: 6px 14px;
+    border-top: 1px solid var(--line-soft);
   }
   .help .r.on {
     background: color-mix(in srgb, var(--ask) 10%, transparent);
   }
-  .help .r b {
+  .help .l1 {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 10px;
+  }
+  .help .l1 b {
     font: 600 12px var(--mono);
     color: var(--ask);
   }
-  .help .ty {
+  .help .l1 .on {
+    flex: 1;
+    min-width: 0;
+    font-size: 11px;
+    color: var(--fg-faint);
+  }
+  .help .l1 .gives {
     font: 10.5px var(--mono);
     color: var(--fg-dim);
   }
-  .help .d,
-  .help code {
-    grid-column: 2;
+  .help .d {
     color: var(--fg-dim);
   }
-  .help code {
-    font: 11px var(--mono);
+  .help .r code {
+    display: block;
     color: var(--fg-faint);
   }
   .tip {
@@ -968,6 +1090,113 @@
     white-space: nowrap;
     font: 11px var(--mono);
     color: var(--fg-dim);
+  }
+  /* The Woop's surface, ported (ExploreSections) — the same frame, columns and
+     cells, so a module's functions look the same wherever they are asked for. */
+  .surface {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    margin: 6px 10px 4px;
+    border: 1px solid var(--doc-line);
+    border-radius: 8px;
+    background: var(--code-bg);
+    overflow: hidden;
+  }
+  .surface .col {
+    min-width: 0;
+  }
+  .surface .col + .col {
+    border-left: 1px solid var(--line-soft);
+  }
+  .clabel {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 7px 10px;
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--fg-faint);
+    background: var(--doc-raised);
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .clabel .bar {
+    width: 12px;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--pub);
+  }
+  .col.private .clabel .bar {
+    background: var(--priv);
+  }
+  .clabel .n {
+    margin-left: auto;
+    padding: 0 5px;
+    border-radius: 3px;
+    font: 400 9px var(--mono);
+    background: var(--code-bg);
+    color: var(--fg-dim);
+  }
+  .surface table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  .surface tr {
+    cursor: pointer;
+  }
+  .surface tr:hover {
+    background: var(--sel);
+  }
+  .surface tr:hover td {
+    color: var(--accent);
+  }
+  .surface td {
+    height: 23px;
+    padding: 0 10px;
+    font: 11px var(--mono);
+    color: var(--fg-dim);
+    border-bottom: 1px solid var(--line-soft);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .surface tr:last-child td {
+    border-bottom: 0;
+  }
+  .surface td .ar {
+    color: var(--fg-faint);
+  }
+  .surface td.ln {
+    width: 1%;
+    text-align: right;
+    font-size: 9.5px;
+    color: var(--fg-faint);
+    font-variant-numeric: tabular-nums;
+  }
+  .surface tr.new td {
+    animation: newrow 1.6s var(--ease-out);
+  }
+  .surface .none {
+    margin: 0;
+    padding: 8px 10px;
+    font-size: 11px;
+    font-style: italic;
+    color: var(--fg-faint);
+  }
+  .grp {
+    padding: 6px 12px 2px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--fg-faint);
+  }
+  .grp span {
+    font-weight: 400;
+  }
+  .row .tag.done {
+    color: var(--pub);
   }
   .row .tag {
     flex: none;
@@ -1200,6 +1429,9 @@
     }
     .graph :global(.head.std) {
       fill: var(--fg-faint);
+    }
+    .surface tr.new td {
+      animation: none;
     }
     .row.new {
       animation: none;

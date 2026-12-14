@@ -1,5 +1,5 @@
 <script lang="ts">
-  // The Gloom-lang guide: eight recipes — a question beside the query that
+  // The Gloom-lang guide: the recipes — a question beside the query that
   // answers it — and nothing else. A longer guide (the shape, every step,
   // depth, claims, storage) was written in the mockup and cut: too much to read;
   // the recipes were what got used, and `?` on a query lists every step.
@@ -8,11 +8,13 @@
   const RECIPES: [string, string][] = [
     ["What breaks if I change this?", "Billing.charge/2 |> called_by()"],
     ["How does the app reach this?", "Billing.charge/2 |> called_by(depth: 4)"],
-    ["What does this job actually do?", "RenewalCron.perform/1 |> calls(depth: 3)"],
+    ["What does this job actually do?", "RenewalCron.perform/1 |> reaches(depth: 3)"],
+    ["What does this module offer?", "MyApp.Billing |> functions()"],
     ["What are the background jobs?", "Oban.Worker |> used_by()"],
     ["Who implements this behaviour?", "MyApp.PaymentProvider |> used_by()"],
     ["Who talks to the database, and how much?", "MyApp.Repo |> called_by() |> modules()"],
-    ["Every function following a convention", 'functions() |> named("handle_*")'],
+    ["Every function following a convention", 'functions(named: "handle_*")'],
+    ["Every controller", 'modules(named: "*Controller")'],
     ["Does the web layer stay out of the Repo?", "MyApp.Repo |> called_by() |> within(MyAppWeb) |> expect_none()"],
   ];
 
@@ -42,7 +44,7 @@
       <button onclick={onclose}>esc</button>
     </header>
     <div class="body">
-      <p class="lead">A thing, then steps, joined by <code>|&gt;</code>. Every query below is one you can paste into a <b>+ Query</b>.</p>
+      <p class="lead">A thing, then steps, joined by <code>|&gt;</code>. Every query below is one you can paste into a <b>+ Woop</b>.</p>
       <table>
         <tbody>
           <tr><th>To find out</th><th>Ask</th></tr>
@@ -52,7 +54,7 @@
         </tbody>
       </table>
       <p class="keys">
-        <kbd>Tab</kbd> or <kbd>↵</kbd> takes a completion · <kbd>↑</kbd><kbd>↓</kbd> move · <kbd>⌘↵</kbd> runs · <kbd>esc</kbd> closes ·
+        <kbd>Tab</kbd> or <kbd>↵</kbd> takes a completion · <kbd>↑</kbd><kbd>↓</kbd> move · <kbd>⌘R</kbd> runs · <kbd>esc</kbd> closes ·
         <b>?</b> on a query lists every step
       </p>
     </div>
