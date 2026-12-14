@@ -16,6 +16,7 @@
 pub mod complete;
 
 use crate::model::{FileEntry, FnLite, ProjectModel};
+use std::collections::HashMap;
 use crate::parse::{elixir, ModuleInfo, UseHow};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -31,6 +32,12 @@ pub enum Kind {
     Modules,
     Functions,
     Verdict,
+    /// Tests, by file and describe — `unit_tests()`.
+    Tests,
+    /// Loops of calls between modules — `cycles()`.
+    Cycles,
+    /// A flow's steps, each with what it records — `signals()`.
+    Steps,
 }
 
 impl Kind {
@@ -43,6 +50,9 @@ impl Kind {
             Kind::Modules => "modules",
             Kind::Functions => "functions",
             Kind::Verdict => "a verdict",
+            Kind::Tests => "tests",
+            Kind::Cycles => "cycles",
+            Kind::Steps => "a flow's steps",
         }
     }
     pub fn short(self) -> &'static str {
@@ -53,6 +63,9 @@ impl Kind {
             Kind::Modules => "modules",
             Kind::Functions => "functions",
             Kind::Verdict => "✓/✗",
+            Kind::Tests => "tests",
+            Kind::Cycles => "cycles",
+            Kind::Steps => "steps",
         }
     }
 }
@@ -65,6 +78,8 @@ pub enum Takes {
     Sites,
     Modules,
     Functions,
+    Tests,
+    Cycles,
 }
 
 impl Takes {
@@ -76,6 +91,8 @@ impl Takes {
                 | (Takes::Sites, Kind::Sites)
                 | (Takes::Modules, Kind::Modules)
                 | (Takes::Functions, Kind::Functions)
+                | (Takes::Tests, Kind::Tests)
+                | (Takes::Cycles, Kind::Cycles)
         )
     }
     fn words(self) -> &'static str {
@@ -85,6 +102,8 @@ impl Takes {
             Takes::Sites => "call sites",
             Takes::Modules => "modules",
             Takes::Functions => "functions",
+            Takes::Tests => "tests",
+            Takes::Cycles => "cycles",
         }
     }
     fn short(self) -> &'static str {
@@ -94,6 +113,8 @@ impl Takes {
             Takes::Sites => "sites",
             Takes::Modules => "modules",
             Takes::Functions => "functions",
+            Takes::Tests => "tests",
+            Takes::Cycles => "cycles",
         }
     }
 }
@@ -128,25 +149,45 @@ impl Step {
     }
 }
 
+/// What names functions, for every step about functions: one function, a
+/// module (its functions), a namespace (every function under it — it arrives as
+/// modules), or a set an earlier step found. `|> functions()` is never needed
+/// just to get there.
+const FNS: &[Takes] = &[Takes::Ref, Takes::Modules, Takes::Functions];
+
 pub const STEPS: &[Step] = &[
     Step { name: "called_by", takes: &[Takes::Ref, Takes::Functions, Takes::Modules], gives: Gives::Kind(Kind::Sites),
-        doc: "every call into it — depth: N follows the callers' callers", ex: "MyApp.Billing.charge/2 |> called_by(depth: 3)", arg: Some("depth: N"), optional: true },
+        doc: "every call into it — depth: N follows the callers' callers; a module in, the modules calling it out", ex: "MyApp.Billing.charge/2 |> called_by(depth: 3)", arg: Some("depth: N"), optional: true },
     // `reaches`, not `calls`: beside `called_by` the two read as one thing, and
     // "reach" is already the Woop's word for exactly this picture. Not
     // `internal_calls` — the answer goes out to other modules too. `calls` is
     // gone, not aliased: one name per thing.
-    Step { name: "reaches", takes: &[Takes::Ref, Takes::Functions], gives: Gives::Kind(Kind::Sites),
+    Step { name: "reaches", takes: &[Takes::Ref, Takes::Functions, Takes::Modules], gives: Gives::Kind(Kind::Sites),
         doc: "everything it calls, here and in other modules — the Woop's reach; depth: N keeps going", ex: "MyApp.Checkout.complete/1 |> reaches()", arg: Some("depth: N"), optional: true },
     Step { name: "used_by", takes: &[Takes::Modref], gives: Gives::Kind(Kind::Modules),
-        doc: "modules that `use` it or declare it as @behaviour", ex: "Oban.Worker |> used_by()", arg: None, optional: false },
+        doc: "modules that `use` it or declare it as @behaviour — with each one's callbacks, when they are known", ex: "Oban.Worker |> used_by()", arg: None, optional: false },
     Step { name: "functions", takes: &[Takes::Modref, Takes::Sites, Takes::Modules], gives: Gives::Kind(Kind::Functions),
         doc: "a module's functions, public and private — or the functions call sites are in; named: filters", ex: "MyApp.Billing |> functions(named: \"mark_*\")", arg: Some("named: \"…\""), optional: true },
-    Step { name: "modules", takes: &[Takes::Sites, Takes::Functions], gives: Gives::Kind(Kind::Modules),
-        doc: "the modules they are in; named: filters", ex: "MyApp.Repo |> called_by() |> modules()", arg: Some("named: \"…\""), optional: true },
-    Step { name: "within", takes: &[Takes::Sites, Takes::Modules, Takes::Functions], gives: Gives::Same,
-        doc: "only what is inside one part of the app", ex: "… |> within(MyAppWeb)", arg: Some("part"), optional: false },
-    Step { name: "expect_none", takes: &[Takes::Sites, Takes::Modules, Takes::Functions], gives: Gives::Kind(Kind::Verdict),
-        doc: "a claim: this should find nothing", ex: "… |> expect_none()", arg: None, optional: false },
+    Step { name: "modules", takes: &[Takes::Modref, Takes::Sites, Takes::Functions, Takes::Modules], gives: Gives::Kind(Kind::Modules),
+        doc: "everything under a module or namespace — or the modules call sites lead to; named: filters", ex: "MyApp.Subscriptions |> modules()", arg: Some("named: \"…\""), optional: true },
+    Step { name: "unit_tests", takes: FNS, gives: Gives::Kind(Kind::Tests),
+        doc: "the tests that call it — through a setup or a helper too; depth: N adds tests reaching it through others", ex: "MyApp.Billing.charge/2 |> unit_tests(depth: 2)", arg: Some("depth: N"), optional: true },
+    Step { name: "untested", takes: FNS, gives: Gives::Kind(Kind::Functions),
+        doc: "public functions no test calls", ex: "MyApp.Billing |> untested()", arg: None, optional: false },
+    Step { name: "only_called_inside", takes: FNS, gives: Gives::Kind(Kind::Functions),
+        doc: "public functions nothing outside their module calls — candidates to make private", ex: "MyApp.Billing |> only_called_inside()", arg: None, optional: false },
+    Step { name: "largest", takes: FNS, gives: Gives::Kind(Kind::Functions),
+        doc: "the longest functions, every clause counted (5 unless you say)", ex: "MyApp |> largest(5)", arg: Some("n"), optional: true },
+    Step { name: "cycles", takes: &[Takes::Modref, Takes::Modules], gives: Gives::Kind(Kind::Cycles),
+        doc: "modules that call each other in a loop", ex: "MyApp |> cycles()", arg: None, optional: false },
+    Step { name: "signals", takes: &[Takes::Ref, Takes::Functions], gives: Gives::Kind(Kind::Steps),
+        doc: "a flow's steps and what each records in production — metrics, logs, traces — and where it is blind; depth: N", ex: "MyApp.Workers.RenewalCron.perform/1 |> signals(depth: 4)", arg: Some("depth: N"), optional: true },
+    Step { name: "within", takes: &[Takes::Sites, Takes::Modules, Takes::Functions, Takes::Tests], gives: Gives::Same,
+        doc: "only what is inside one part of the app (a call: its far end)", ex: "… |> within(MyAppWeb)", arg: Some("part"), optional: false },
+    Step { name: "outside", takes: &[Takes::Sites, Takes::Modules, Takes::Functions, Takes::Tests], gives: Gives::Same,
+        doc: "only what lies outside one part of the app — what crosses its boundary", ex: "MyApp.Subscriptions |> reaches() |> outside(MyApp.Subscriptions)", arg: Some("part"), optional: false },
+    Step { name: "expect_none", takes: &[Takes::Sites, Takes::Modules, Takes::Functions, Takes::Tests, Takes::Cycles], gives: Gives::Kind(Kind::Verdict),
+        doc: "a claim: this should find nothing", ex: "MyApp |> cycles() |> expect_none()", arg: None, optional: false },
 ];
 
 pub struct Source {
@@ -181,6 +222,10 @@ fn named_of(arg: &str, name: &str) -> Result<Option<String>, String> {
 }
 
 fn fn_item(m: &ProjectModel, module: &str, f: &FnLite) -> Option<Item> {
+    fn_item_with(m, module, f, None)
+}
+
+fn fn_item_with(m: &ProjectModel, module: &str, f: &FnLite, detail: Option<String>) -> Option<Item> {
     let (file, _) = m.module(module)?;
     Some(Item::Fn(FnItem {
         module: module.to_string(),
@@ -191,6 +236,9 @@ fn fn_item(m: &ProjectModel, module: &str, f: &FnLite) -> Option<Item> {
         line: f.line,
         end: f.end,
         private: f.private,
+        size: f.size,
+        clauses: f.clauses,
+        detail,
     }))
 }
 
@@ -284,6 +332,79 @@ pub struct ModItem {
     pub line: u32,
     pub how: Option<UseHow>,
     pub count: Option<u32>,
+    /// `used_by()` of a behaviour the project defines: each of its callbacks,
+    /// and whether this module defines it.
+    pub callbacks: Option<Vec<CallbackMark>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallbackMark {
+    pub name: String,
+    pub arity: u8,
+    /// Where this module defines it; `None` when it is missing.
+    pub line: Option<u32>,
+    /// Where the behaviour declares it — what a missing one opens.
+    pub declared: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestItem {
+    /// The test module.
+    pub module: String,
+    pub path: String,
+    pub rel: String,
+    pub describe: Option<String>,
+    pub name: String,
+    pub line: u32,
+    pub end: u32,
+    /// 1 when the test calls it; more when it reaches it through other functions.
+    pub hop: u8,
+    /// For a test that reaches it through another function: that function.
+    pub via: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CycleItem {
+    /// The loop in order; the first is repeated at the end only in the reading.
+    pub modules: Vec<String>,
+    /// One call for each link of the loop, in the same order.
+    pub calls: Vec<Site>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Signal {
+    /// `metric`, `log` or `trace`.
+    pub kind: &'static str,
+    /// A log's level.
+    pub level: Option<String>,
+    /// What it says: the event's name, the message, the span's name — as written.
+    pub text: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepItem {
+    pub module: String,
+    pub path: String,
+    pub rel: String,
+    pub name: String,
+    pub arity: u8,
+    pub line: u32,
+    pub end: u32,
+    /// 1 for where the flow starts.
+    pub hop: u8,
+    /// The step that calls this one (`Module.fun/arity`).
+    pub parent: Option<String>,
+    /// `visible`, `quiet` or `blind`.
+    pub verdict: &'static str,
+    pub signals: Vec<Signal>,
+    /// What it calls outside the app — why a silent step is blind.
+    pub outside: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -297,6 +418,11 @@ pub struct FnItem {
     pub line: u32,
     pub end: u32,
     pub private: bool,
+    /// Lines, every clause counted.
+    pub size: u32,
+    pub clauses: u8,
+    /// A word on why it is here — `called by charge/2` for `only_called_inside()`.
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -305,6 +431,9 @@ pub enum Item {
     Site(Site),
     Module(ModItem),
     Fn(FnItem),
+    Test(TestItem),
+    Cycle(CycleItem),
+    Step(StepItem),
 }
 
 impl Item {
@@ -313,6 +442,18 @@ impl Item {
             Item::Site(s) => &s.module,
             Item::Module(m) => &m.module,
             Item::Fn(f) => &f.module,
+            Item::Test(t) => &t.module,
+            Item::Cycle(c) => c.modules.first().map_or("", String::as_str),
+            Item::Step(s) => &s.module,
+        }
+    }
+
+    /// The end that matters for `within()` / `outside()`: a call's far end — who
+    /// calls, for `called_by()`; what is called, for `reaches()`.
+    fn far(&self) -> &str {
+        match self {
+            Item::Site(s) if s.out => &s.target.module,
+            other => other.module(),
         }
     }
 }
@@ -361,6 +502,14 @@ pub struct Answer {
     pub skipped: u32,
     pub error: Option<QError>,
     pub generation: u64,
+    /// `module` when a module went into `called_by()` / `reaches()`: the answer
+    /// is read at module level — the modules on the other end, with counts.
+    pub level: Option<&'static str>,
+    /// For `untested()`: how many public functions were asked about.
+    pub total: Option<u32>,
+    /// How a list of functions is read, when the last step decides it:
+    /// `ranked` (largest), `untested`, `inside` (only_called_inside).
+    pub shape: Option<&'static str>,
 }
 
 impl Answer {
@@ -511,10 +660,15 @@ pub fn kind_of(m: &ProjectModel, text: &str) -> Option<Kind> {
     let src = parts[0].1.trim();
     let mut kind = match split_call(src) {
         Some((name, _)) => source(name)?.gives,
-        None => {
-            let r = resolve_ref(m, src).ok()?;
-            if r.fun.is_some() { Kind::Fnref } else { Kind::Modref }
-        }
+        None => match resolve_ref(m, src) {
+            Ok(r) if r.fun.is_none() && namespace(m, src).is_some() => Kind::Modules,
+            Ok(r) if r.fun.is_some() => Kind::Fnref,
+            Ok(_) => Kind::Modref,
+            Err(_) => {
+                namespace(m, src)?;
+                Kind::Modules
+            }
+        },
     };
     for (_, seg) in &parts[1..] {
         let (name, _) = split_call(seg)?;
@@ -723,6 +877,306 @@ fn calls(m: &ProjectModel, from: &Val, depth: u8) -> Result<Vec<Item>, String> {
     Ok(out)
 }
 
+// ---- the rule, and the namespaces it lets in --------------------------------
+
+/// A name that is only a namespace — `MyApp`, with no module of its own. The
+/// project's own namespace wins over an outside module of the same name:
+/// `MyAppWeb` is the web layer's modules, though `use MyAppWeb, :controller`
+/// also names a (macro) module `MyAppWeb`.
+pub fn namespace(m: &ProjectModel, text: &str) -> Option<String> {
+    if m.in_project(text) {
+        return None;
+    }
+    if m.namespaces.contains(text) {
+        return Some(text.to_string());
+    }
+    if m.externals.contains(text) {
+        return None;
+    }
+    resolve_scope(m, text).ok()
+}
+
+fn mod_item(f: &FileEntry, mi: &ModuleInfo) -> Item {
+    Item::Module(ModItem { module: mi.name.clone(), path: f.path.clone(), rel: f.rel.clone(), line: mi.line, how: None, count: None, callbacks: None })
+}
+
+/// Every module under a name — and the module itself, when it is one.
+fn modules_under(m: &ProjectModel, name: &str) -> Vec<Item> {
+    let prefix = format!("{name}.");
+    m.modules().filter(|(_, mi)| mi.name == name || mi.name.starts_with(&prefix)).map(|(f, mi)| mod_item(f, mi)).collect()
+}
+
+/// The functions a value names, by the one rule for every step about
+/// functions: a function, a module's functions, every function of a set of
+/// modules (a namespace arrives as one), or a set an earlier step found.
+fn fns_of(m: &ProjectModel, v: &Val) -> Result<Vec<(String, FnLite)>, String> {
+    Ok(match v {
+        Val::One(r) => {
+            let fs = m.fns.get(&r.module).ok_or_else(|| format!("`{}` is not in this project, so its functions cannot be read.", r.module))?;
+            fs.iter()
+                .filter(|f| r.fun.as_ref().is_none_or(|n| *n == f.name) && r.arity.is_none_or(|a| a == f.arity))
+                .map(|f| (r.module.clone(), f.clone()))
+                .collect()
+        }
+        Val::Many(Kind::Modules, items) => items
+            .iter()
+            .flat_map(|i| {
+                let md = i.module().to_string();
+                m.fns.get(&md).into_iter().flatten().map(move |f| (md.clone(), f.clone()))
+            })
+            .collect(),
+        Val::Many(Kind::Functions, items) => items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Fn(fi) => m.fns.get(&fi.module)?.iter().find(|f| f.name == fi.name && f.arity == fi.arity).map(|f| (fi.module.clone(), f.clone())),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+fn fid(module: &str, name: &str, arity: u8) -> String {
+    format!("{module}.{name}/{arity}")
+}
+
+/// What a call targets, as a function's identity.
+fn target_id(m: &ProjectModel, c: &crate::parse::Call) -> String {
+    fid(&c.module, &c.fun, m.canonical_arity(&c.module, &c.fun, c.arity))
+}
+
+// ---- tests ------------------------------------------------------------------
+
+/// The tests that call these functions — hop 1 — and, with `depth`, the tests
+/// that call a function that calls them, hop by hop.
+fn unit_tests(m: &ProjectModel, targets: &[(String, FnLite)], depth: u8) -> Vec<Item> {
+    let mut level: HashMap<String, u8> = targets.iter().map(|(md, f)| (fid(md, &f.name, f.arity), 1)).collect();
+    let mut frontier: HashSet<String> = level.keys().cloned().collect();
+    for hop in 2..=depth {
+        let mut next = HashSet::new();
+        for (_, module) in m.modules() {
+            for c in &module.calls {
+                if frontier.contains(&target_id(m, c)) {
+                    let caller = format!("{}.{}", module.name, c.caller);
+                    if !level.contains_key(&caller) {
+                        level.insert(caller.clone(), hop);
+                        next.insert(caller);
+                    }
+                }
+            }
+        }
+        frontier = next;
+    }
+    let mut out = Vec::new();
+    for (f, t) in m.all_tests() {
+        let best = t
+            .calls
+            .iter()
+            .filter_map(|c| {
+                let id = target_id(m, c);
+                level.get(&id).map(|h| (*h, id))
+            })
+            .min_by_key(|(h, _)| *h);
+        if let Some((hop, id)) = best {
+            out.push(Item::Test(TestItem {
+                module: t.module.clone(),
+                path: f.path.clone(),
+                rel: f.rel.clone(),
+                describe: t.describe.clone(),
+                name: t.name.clone(),
+                line: t.line,
+                end: t.end,
+                hop,
+                via: (hop > 1).then_some(id),
+            }));
+        }
+    }
+    out
+}
+
+// ---- cycles -----------------------------------------------------------------
+
+/// Loops of calls among a set of modules: each strongly connected group of two
+/// or more, read as one loop through it — the shortest from its first module
+/// back to itself — with the call that makes each link.
+fn cycles(m: &ProjectModel, names: &[String]) -> Vec<Item> {
+    let idx: HashMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+    let n = names.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut link: HashMap<(usize, usize), Site> = HashMap::new();
+    for (a, name) in names.iter().enumerate() {
+        let Some((f, module)) = m.module(name) else { continue };
+        for c in &module.calls {
+            let Some(&b) = idx.get(c.module.as_str()) else { continue };
+            if a == b {
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(e) = link.entry((a, b)) {
+                e.insert(site(m, f, module, c, true, 1));
+                adj[a].push(b);
+            }
+        }
+    }
+    // Tarjan, iterative enough for a project's modules.
+    struct T { index: Vec<Option<usize>>, low: Vec<usize>, on: Vec<bool>, stack: Vec<usize>, next: usize, sccs: Vec<Vec<usize>> }
+    fn strong(v: usize, adj: &[Vec<usize>], t: &mut T) {
+        t.index[v] = Some(t.next);
+        t.low[v] = t.next;
+        t.next += 1;
+        t.stack.push(v);
+        t.on[v] = true;
+        for &w in &adj[v] {
+            if t.index[w].is_none() {
+                strong(w, adj, t);
+                t.low[v] = t.low[v].min(t.low[w]);
+            } else if t.on[w] {
+                t.low[v] = t.low[v].min(t.index[w].unwrap_or(usize::MAX));
+            }
+        }
+        if Some(t.low[v]) == t.index[v] {
+            let mut scc = Vec::new();
+            while let Some(w) = t.stack.pop() {
+                t.on[w] = false;
+                scc.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            t.sccs.push(scc);
+        }
+    }
+    let mut t = T { index: vec![None; n], low: vec![0; n], on: vec![false; n], stack: Vec::new(), next: 0, sccs: Vec::new() };
+    for v in 0..n {
+        if t.index[v].is_none() {
+            strong(v, &adj, &mut t);
+        }
+    }
+    let mut out = Vec::new();
+    for scc in t.sccs.into_iter().filter(|s| s.len() > 1) {
+        let inside: HashSet<usize> = scc.iter().copied().collect();
+        let start = *scc.iter().min_by_key(|&&v| &names[v]).expect("non-empty");
+        // Shortest way round, breadth first, from `start` back to it.
+        let mut prev: HashMap<usize, usize> = HashMap::new();
+        let mut queue = std::collections::VecDeque::from([start]);
+        let mut back = None;
+        while let Some(v) = queue.pop_front() {
+            for &w in &adj[v] {
+                if !inside.contains(&w) {
+                    continue;
+                }
+                if w == start {
+                    back = Some(v);
+                    break;
+                }
+                if let std::collections::hash_map::Entry::Vacant(e) = prev.entry(w) {
+                    e.insert(v);
+                    queue.push_back(w);
+                }
+            }
+            if back.is_some() {
+                break;
+            }
+        }
+        let Some(last) = back else { continue };
+        let mut path = vec![last];
+        while let Some(&p) = prev.get(path.last().expect("non-empty")) {
+            path.push(p);
+        }
+        if *path.last().expect("non-empty") != start {
+            path.push(start);
+        }
+        path.reverse();
+        let calls = path.iter().enumerate().filter_map(|(i, &a)| link.get(&(a, path[(i + 1) % path.len()])).cloned()).collect();
+        out.push(Item::Cycle(CycleItem { modules: path.iter().map(|&v| names[v].clone()).collect(), calls }));
+    }
+    out.sort_by(|a, b| a.module().cmp(b.module()));
+    out
+}
+
+// ---- signals ----------------------------------------------------------------
+
+const LOG_LEVELS: [&str; 9] = ["debug", "info", "notice", "warning", "warn", "error", "critical", "alert", "emergency"];
+
+/// A call that says something in production: a telemetry event (a metric), a
+/// log, a span (a trace). `None` for every other call.
+fn signal_of(c: &crate::parse::Call) -> Option<Signal> {
+    let text = c.arg.clone().unwrap_or_default();
+    match c.module.as_str() {
+        ":telemetry" if matches!(c.fun.as_str(), "execute" | "span") => Some(Signal { kind: "metric", level: None, text, line: c.line }),
+        "Logger" if LOG_LEVELS.contains(&c.fun.as_str()) => Some(Signal { kind: "log", level: Some(if c.fun == "warn" { "warning".into() } else { c.fun.clone() }), text, line: c.line }),
+        "Logger" if c.fun == "log" => Some(Signal { kind: "log", level: None, text, line: c.line }),
+        md if md.ends_with("Tracer") && matches!(c.fun.as_str(), "with_span" | "start_span" | "span") => Some(Signal { kind: "trace", level: None, text, line: c.line }),
+        _ => None,
+    }
+}
+
+/// Walk a flow from where it starts, in the order the code calls, and say for
+/// each step what it records — and, for one that records nothing, whether it
+/// calls outside the app, which is where production is blind.
+fn signals(m: &ProjectModel, starts: &[(String, FnLite)], depth: u8) -> Vec<Item> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    #[allow(clippy::too_many_arguments)]
+    fn visit(m: &ProjectModel, module: &str, f: &FnLite, hop: u8, parent: Option<String>, depth: u8, seen: &mut HashSet<String>, out: &mut Vec<Item>) {
+        let id = fid(module, &f.name, f.arity);
+        if !seen.insert(id.clone()) {
+            return;
+        }
+        let Some((file, mi)) = m.module(module) else { return };
+        let sig = format!("{}/{}", f.name, f.arity);
+        let mut calls: Vec<&crate::parse::Call> = mi.calls.iter().filter(|c| c.caller == sig).collect();
+        calls.sort_by_key(|c| c.line);
+        let mut said = Vec::new();
+        let mut outside: Vec<String> = Vec::new();
+        let mut next: Vec<(String, FnLite)> = Vec::new();
+        for c in &calls {
+            if let Some(s) = signal_of(c) {
+                said.push(s);
+                continue;
+            }
+            let ar = m.canonical_arity(&c.module, &c.fun, c.arity);
+            if let Some(callee) = m.fns.get(&c.module).and_then(|fs| fs.iter().find(|x| x.name == c.fun && x.arity == ar)) {
+                let itself = c.module == module && callee.name == f.name && callee.arity == f.arity;
+                let queued = next.iter().any(|(md, x)| *md == c.module && x.name == callee.name && x.arity == callee.arity);
+                if !itself && !queued {
+                    next.push((c.module.clone(), callee.clone()));
+                }
+            } else if !elixir::is_stdlib(&c.module) && !c.module.starts_with(':') {
+                // Not the app's own code: a library, an API, or functions a
+                // library generates in the app (`MyApp.Repo.all/1`).
+                let name = format!("{}.{}", c.module, c.fun);
+                if !outside.contains(&name) {
+                    outside.push(name);
+                }
+            }
+        }
+        let verdict = if !said.is_empty() { "visible" } else if !outside.is_empty() { "blind" } else { "quiet" };
+        out.push(Item::Step(StepItem {
+            module: module.to_string(),
+            path: file.path.clone(),
+            rel: file.rel.clone(),
+            name: f.name.clone(),
+            arity: f.arity,
+            line: f.line,
+            end: f.end,
+            hop: hop + 1,
+            parent,
+            verdict,
+            signals: said,
+            outside,
+        }));
+        if hop < depth {
+            for (md, callee) in next {
+                visit(m, &md, &callee, hop + 1, Some(id.clone()), depth, seen, out);
+            }
+        }
+    }
+    for (md, f) in starts {
+        visit(m, md, f, 0, None, depth, &mut seen, &mut out);
+    }
+    out
+}
+
 fn apply_step(m: &ProjectModel, name: &str, arg: &str, cur: &Val) -> Result<(Val, u8), String> {
     let items = match cur {
         Val::Many(_, items) => items.clone(),
@@ -739,43 +1193,70 @@ fn apply_step(m: &ProjectModel, name: &str, arg: &str, cur: &Val) -> Result<(Val
         }
         "used_by" => {
             let Val::One(r) = cur else { unreachable!("kind-checked") };
-            let mut out = Vec::new();
+            // A behaviour the project defines: what it asks of its implementers.
+            let asks = m.module(&r.module).map(|(_, b)| b.callbacks.clone()).unwrap_or_default();
+            let mut out: Vec<(usize, Item)> = Vec::new();
             for (f, module) in m.modules() {
                 if let Some(u) = module.uses.iter().find(|u| u.module == r.module) {
-                    out.push(Item::Module(ModItem { module: module.name.clone(), path: f.path.clone(), rel: f.rel.clone(), line: u.line, how: Some(u.how), count: None }));
+                    let marks = (!asks.is_empty()).then(|| {
+                        asks.iter()
+                            .map(|cb| CallbackMark {
+                                name: cb.name.clone(),
+                                arity: cb.arity,
+                                line: m.fns.get(&module.name).and_then(|fs| fs.iter().find(|x| x.name == cb.name && x.arity == cb.arity)).map(|x| x.line),
+                                declared: cb.line,
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    let missing = marks.as_ref().map_or(0, |ms| ms.iter().filter(|x| x.line.is_none()).count());
+                    out.push((missing, Item::Module(ModItem { module: module.name.clone(), path: f.path.clone(), rel: f.rel.clone(), line: u.line, how: Some(u.how), count: None, callbacks: marks })));
                 }
             }
-            (Val::Many(Kind::Modules, out), 1)
+            // Incomplete implementers first: they are the finding.
+            out.sort_by_key(|o| std::cmp::Reverse(o.0));
+            (Val::Many(Kind::Modules, out.into_iter().map(|(_, i)| i).collect()), 1)
         }
-        "within" => {
+        "within" | "outside" => {
             if arg.is_empty() {
-                return Err("`within()` needs a part of the app — `within(MyAppWeb)`.".into());
+                return Err(format!("`{name}()` needs a part of the app — `{name}(MyAppWeb)`."));
             }
             let scope = resolve_scope(m, arg)?;
-            (Val::Many(cur.kind(), items.into_iter().filter(|i| in_scope(i.module(), &scope)).collect()), 1)
+            let keep = name == "within";
+            (Val::Many(cur.kind(), items.into_iter().filter(|i| in_scope(i.far(), &scope) == keep).collect()), 1)
         }
         "modules" => {
             let named = named_of(arg, name)?;
-            let sites = cur.kind() == Kind::Sites;
-            let mut order: Vec<String> = Vec::new();
-            let mut by: BTreeMap<String, ModItem> = BTreeMap::new();
-            for i in &items {
-                let (module, path, rel, line) = match i {
-                    Item::Site(s) => (&s.module, &s.path, &s.rel, s.line),
-                    Item::Fn(f) => (&f.module, &f.path, &f.rel, f.line),
-                    Item::Module(x) => (&x.module, &x.path, &x.rel, x.line),
-                };
-                let line = m.module(module).map_or(line, |(_, mi)| mi.line);
-                let e = by.entry(module.clone()).or_insert_with(|| {
-                    order.push(module.clone());
-                    ModItem { module: module.clone(), path: path.clone(), rel: rel.clone(), line, how: None, count: sites.then_some(0) }
-                });
-                if let Some(c) = e.count.as_mut() {
-                    *c += 1;
+            let keep = |md: &str| named.as_ref().is_none_or(|p| glob(p, md.rsplit('.').next().unwrap_or("")));
+            let found: Vec<Item> = match cur {
+                // Everything under a module — itself included.
+                Val::One(r) => modules_under(m, &r.module),
+                Val::Many(Kind::Modules, _) => items,
+                _ => {
+                    // From calls: the modules on the far end — the callers for
+                    // `called_by()`, the called for `reaches()` — with a count.
+                    let sites = cur.kind() == Kind::Sites;
+                    let mut order: Vec<String> = Vec::new();
+                    let mut by: BTreeMap<String, ModItem> = BTreeMap::new();
+                    for i in &items {
+                        let module = match i {
+                            // A module's calls to itself are not what it depends on.
+                            Item::Site(s) if s.target.module == s.module => continue,
+                            Item::Site(_) => i.far().to_string(),
+                            other => other.module().to_string(),
+                        };
+                        let Some((f, mi)) = m.module(&module) else { continue };
+                        let e = by.entry(module.clone()).or_insert_with(|| {
+                            order.push(module.clone());
+                            ModItem { module: module.clone(), path: f.path.clone(), rel: f.rel.clone(), line: mi.line, how: None, count: sites.then_some(0), callbacks: None }
+                        });
+                        if let Some(c) = e.count.as_mut() {
+                            *c += 1;
+                        }
+                    }
+                    order.into_iter().filter_map(|k| by.remove(&k)).map(Item::Module).collect()
                 }
-            }
-            let keep = |i: &ModItem| named.as_ref().is_none_or(|p| glob(p, i.module.rsplit('.').next().unwrap_or("")));
-            (Val::Many(Kind::Modules, order.into_iter().filter_map(|k| by.remove(&k)).filter(keep).map(Item::Module).collect()), 1)
+            };
+            (Val::Many(Kind::Modules, found.into_iter().filter(|i| keep(i.module())).collect()), 1)
         }
         "functions" => {
             let named = named_of(arg, name)?;
@@ -785,37 +1266,91 @@ fn apply_step(m: &ProjectModel, name: &str, arg: &str, cur: &Val) -> Result<(Val
                 if named.as_ref().is_some_and(|p| !glob(p, &f.name)) {
                     return;
                 }
-                if seen.insert(format!("{module}.{}/{}", f.name, f.arity)) {
+                if seen.insert(fid(module, &f.name, f.arity)) {
                     out.extend(fn_item(m, module, f));
                 }
             };
-            // One module: its functions, in source order — the Woop's surface.
-            if let Val::One(r) = cur {
-                if !m.in_project(&r.module) {
-                    return Err(format!("`{}` is not in this project, so its functions cannot be read.", r.module));
+            match cur {
+                Val::One(_) | Val::Many(Kind::Modules, _) => {
+                    for (md, f) in fns_of(m, cur)? {
+                        push(&md, &f);
+                    }
                 }
-                for f in m.fns.get(&r.module).into_iter().flatten() {
-                    push(&r.module, f);
-                }
-            }
-            for i in &items {
-                match i {
-                    Item::Site(s) => {
-                        if let Some(c) = &s.caller {
-                            if let Some(f) = m.fns.get(&s.module).and_then(|fs| fs.iter().find(|f| f.name == c.name && f.arity == c.arity)) {
-                                push(&s.module, f);
+                _ => {
+                    for i in &items {
+                        if let Item::Site(s) = i {
+                            // The function on the far end of the call.
+                            let (md, fname, ar) = if s.out {
+                                (s.target.module.as_str(), s.target.fun.as_str(), s.target.arity)
+                            } else if let Some(c) = &s.caller {
+                                (s.module.as_str(), c.name.as_str(), c.arity)
+                            } else {
+                                continue;
+                            };
+                            if let Some(f) = m.fns.get(md).and_then(|fs| fs.iter().find(|f| f.name == fname && f.arity == ar)) {
+                                push(md, f);
                             }
                         }
                     }
-                    Item::Module(x) => {
-                        for f in m.fns.get(&x.module).into_iter().flatten() {
-                            push(&x.module, f);
-                        }
-                    }
-                    Item::Fn(_) => {}
                 }
             }
             (Val::Many(Kind::Functions, out), 1)
+        }
+        "unit_tests" => {
+            let d = depth_of(arg, name)?;
+            (Val::Many(Kind::Tests, unit_tests(m, &fns_of(m, cur)?, d)), d)
+        }
+        "untested" | "only_called_inside" | "largest" => {
+            let fns = fns_of(m, cur)?;
+            let found: Vec<Item> = match name {
+                "untested" => {
+                    let tested: HashSet<String> = m.all_tests().flat_map(|(_, t)| t.calls.iter().map(|c| target_id(m, c))).collect();
+                    fns.iter()
+                        .filter(|(md, f)| !f.private && !tested.contains(&fid(md, &f.name, f.arity)))
+                        .filter_map(|(md, f)| fn_item(m, md, f))
+                        .collect()
+                }
+                "only_called_inside" => fns
+                    .iter()
+                    .filter(|(_, f)| !f.private)
+                    .filter_map(|(md, f)| {
+                        let id = fid(md, &f.name, f.arity);
+                        let callers: Vec<(String, String)> = m
+                            .modules()
+                            .flat_map(|(_, mi)| mi.calls.iter().filter(|c| target_id(m, c) == id).map(move |c| (mi.name.clone(), c.caller.clone())))
+                            .collect();
+                        if callers.is_empty() || callers.iter().any(|(cm, _)| cm != md) {
+                            return None;
+                        }
+                        let mut who: Vec<String> = callers.into_iter().map(|(_, c)| c).collect();
+                        who.sort();
+                        who.dedup();
+                        fn_item_with(m, md, f, Some(format!("called by {}", who.join(", "))))
+                    })
+                    .collect(),
+                _ => {
+                    let n = if arg.is_empty() {
+                        5
+                    } else {
+                        arg.parse::<usize>().ok().filter(|n| (1..=100).contains(n)).ok_or("`largest()` takes how many — `largest(5)`.")?
+                    };
+                    let mut all = fns.clone();
+                    all.sort_by(|a, b| b.1.size.cmp(&a.1.size).then(a.0.cmp(&b.0)).then(a.1.name.cmp(&b.1.name)));
+                    all.iter().take(n).filter_map(|(md, f)| fn_item(m, md, f)).collect()
+                }
+            };
+            (Val::Many(Kind::Functions, found), 1)
+        }
+        "cycles" => {
+            let names: Vec<String> = match cur {
+                Val::One(r) => modules_under(m, &r.module).iter().map(|i| i.module().to_string()).collect(),
+                _ => items.iter().map(|i| i.module().to_string()).collect(),
+            };
+            (Val::Many(Kind::Cycles, cycles(m, &names)), 1)
+        }
+        "signals" => {
+            let d = if arg.is_empty() { 3 } else { depth_of(arg, name)? };
+            (Val::Many(Kind::Steps, signals(m, &fns_of(m, cur)?, d)), d)
         }
         "expect_none" => (Val::Verdict(items.is_empty(), items), 1),
         _ => unreachable!("checked against STEPS"),
@@ -864,6 +1399,7 @@ pub fn run(m: &ProjectModel, text: &str) -> Answer {
                 m.modules()
                     .flat_map(|(f, module)| {
                         module.functions.iter().map(move |x| {
+                            let lite = FnLite::from(x);
                             Item::Fn(FnItem {
                                 module: module.name.clone(),
                                 path: f.path.clone(),
@@ -872,14 +1408,17 @@ pub fn run(m: &ProjectModel, text: &str) -> Answer {
                                 arity: x.arity,
                                 line: x.line,
                                 end: x.end_line,
-                                private: x.visibility == crate::parse::Visibility::Private,
+                                private: lite.private,
+                                size: lite.size,
+                                clauses: lite.clauses,
+                                detail: None,
                             })
                         })
                     })
                     .collect()
             } else {
                 m.modules()
-                    .map(|(f, module)| Item::Module(ModItem { module: module.name.clone(), path: f.path.clone(), rel: f.rel.clone(), line: module.line, how: None, count: None }))
+                    .map(|(f, module)| mod_item(f, module))
                     .collect()
             };
             let keep = |i: &Item| match (i, &named) {
@@ -893,6 +1432,7 @@ pub fn run(m: &ProjectModel, text: &str) -> Answer {
             return fail(answer, err(text, 0, 0, "Start with a module or a function — or `functions(named: \"…\")` / `modules(named: \"…\")` to find one.".into()))
         }
         _ => match resolve_ref(m, src) {
+            Ok(r) if r.fun.is_none() && namespace(m, src).is_some() => Val::Many(Kind::Modules, modules_under(m, &namespace(m, src).expect("checked"))),
             Ok(r) => {
                 let (fun_lines, path) = match m.module(&r.module) {
                     Some((f, _)) => {
@@ -915,7 +1455,11 @@ pub fn run(m: &ProjectModel, text: &str) -> Answer {
                 });
                 Val::One(r)
             }
-            Err(e) => return fail(answer, err(text, span.0, span.1, e)),
+            // `MyApp` — no module of its own: every module under it.
+            Err(e) => match namespace(m, src) {
+                Some(ns) => Val::Many(Kind::Modules, modules_under(m, &ns)),
+                None => return fail(answer, err(text, span.0, span.1, e)),
+            },
         },
     };
 
@@ -949,19 +1493,31 @@ pub fn run(m: &ProjectModel, text: &str) -> Answer {
             return fail(answer, err(text, span.0, span.1, msg));
         };
         let kind = cur.kind();
+        // A module in, a module-level answer out — read by the modules on the
+        // other end. A later step clears it.
+        answer.level = (matches!(name, "called_by" | "reaches") && matches!(kind, Kind::Modref | Kind::Modules)).then_some("module");
         if !st.fits(kind) {
             let takes = st.takes.iter().map(|t| t.words()).collect::<Vec<_>>().join(" or ");
             return fail(answer, err(text, span.0, span.1, format!("`{name}()` takes {takes} — here it gets {} from `{}`.", kind.words(), label_of.split_whitespace().collect::<Vec<_>>().join(" "))));
         }
         match apply_step(m, name, arg, &cur) {
             Ok((next, d)) => {
-                if matches!(name, "called_by" | "reaches") {
+                if matches!(name, "called_by" | "reaches" | "unit_tests" | "signals") {
                     answer.depth = d;
+                }
+                if name == "untested" {
+                    answer.total = Some(fns_of(m, &cur).map(|f| f.iter().filter(|(_, x)| !x.private).count() as u32).unwrap_or(0));
                 }
                 cur = next;
             }
             Err(e) => return fail(answer, err(text, span.0, span.1, e)),
         }
+        answer.shape = match name {
+            "largest" => Some("ranked"),
+            "untested" => Some("untested"),
+            "only_called_inside" => Some("inside"),
+            _ => None,
+        };
         label_of = t.to_string();
     }
 
@@ -981,8 +1537,12 @@ pub fn run(m: &ProjectModel, text: &str) -> Answer {
     }
     for i in &answer.items {
         names.insert(i.module().to_string());
-        if let Item::Site(s) = i {
-            names.insert(s.target.module.clone());
+        match i {
+            Item::Site(s) => {
+                names.insert(s.target.module.clone());
+            }
+            Item::Cycle(c) => names.extend(c.modules.iter().cloned()),
+            _ => {}
         }
     }
     answer.labels = names.into_iter().map(|n| (m.label(&n), n)).map(|(l, n)| (n, l)).collect();

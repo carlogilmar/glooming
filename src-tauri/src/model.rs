@@ -13,7 +13,7 @@
 //! an answer about the test suite.
 
 use crate::commands::projects::{is_elixir, walk};
-use crate::parse::{elixir, FnInfo, ModuleInfo, Visibility};
+use crate::parse::{elixir, FnInfo, ModuleInfo, TestFacts, Visibility};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,6 +39,8 @@ pub struct FileEntry {
     pub partial: bool,
     /// Not read at all — binary, not UTF-8, or over [`MAX_BYTES`].
     pub skipped: bool,
+    /// A test file's tests, with what each calls. Empty for an app file.
+    pub tests: Vec<TestFacts>,
 }
 
 /// A function as the queries need it: where it is and which arities it answers to.
@@ -50,6 +52,9 @@ pub struct FnLite {
     pub line: u32,
     pub end: u32,
     pub private: bool,
+    /// Lines across every clause — what you would read, not the first clause.
+    pub size: u32,
+    pub clauses: u8,
 }
 
 impl From<&FnInfo> for FnLite {
@@ -61,6 +66,8 @@ impl From<&FnInfo> for FnLite {
             line: f.line,
             end: f.end_line,
             private: f.visibility == Visibility::Private,
+            size: f.clause_ranges.iter().map(|r| r.end.saturating_sub(r.start) + 1).sum(),
+            clauses: f.clauses,
         }
     }
 }
@@ -71,6 +78,9 @@ pub struct ProjectModel {
     pub generation: u64,
     /// Sorted by relative path, so every answer comes out in the same order.
     pub files: Vec<FileEntry>,
+    /// The test files, apart: a query about the design is not answered by the
+    /// test suite, but `unit_tests()` and `untested()` ask about it directly.
+    pub tests: Vec<FileEntry>,
     /// Module name → (file index, module index).
     pub by_module: HashMap<String, (usize, usize)>,
     /// Module name → its functions.
@@ -126,8 +136,14 @@ impl ProjectModel {
         self.labels.get(name).cloned().unwrap_or_else(|| name.to_string())
     }
 
+    /// Every test in the project, with the file it is in.
+    pub fn all_tests(&self) -> impl Iterator<Item = (&FileEntry, &TestFacts)> {
+        self.tests.iter().flat_map(|f| f.tests.iter().map(move |t| (f, t)))
+    }
+
     fn index(&mut self) {
         self.files.sort_by(|a, b| a.rel.cmp(&b.rel));
+        self.tests.sort_by(|a, b| a.rel.cmp(&b.rel));
         self.by_module.clear();
         self.fns.clear();
         self.namespaces.clear();
@@ -184,13 +200,16 @@ fn shortest_labels<'a>(all: impl Iterator<Item = &'a String>) -> HashMap<String,
         .collect()
 }
 
-/// The files the model reads: Elixir, not tests.
-fn sources(root: &Path) -> Vec<(String, String)> {
+/// `(path, rel)` of each file to read.
+type Sources = Vec<(String, String)>;
+
+/// The files the model reads: Elixir, split into the app and its tests.
+fn sources(root: &Path) -> (Sources, Sources) {
     walk(root)
         .into_iter()
-        .filter(|f| is_elixir(Path::new(&f.path)) && !crate::index::is_test(&f.rel))
+        .filter(|f| is_elixir(Path::new(&f.path)))
         .map(|f| (f.path, f.rel))
-        .collect()
+        .partition(|(_, rel)| !crate::index::is_test(rel))
 }
 
 fn stamp(path: &str) -> Option<Stamp> {
@@ -208,6 +227,7 @@ fn read_entry(path: &str, rel: &str) -> FileEntry {
         lines: 0,
         partial: false,
         skipped: false,
+        tests: Vec::new(),
     };
     if stamp.is_none_or(|s| s.size > MAX_BYTES) {
         entry.skipped = true;
@@ -218,6 +238,10 @@ fn read_entry(path: &str, rel: &str) -> FileEntry {
         return entry;
     };
     entry.lines = src.lines().count();
+    if crate::index::is_test(rel) {
+        entry.tests = elixir::test_facts(&src);
+        return entry;
+    }
     match elixir::parse_checked(&src) {
         Ok((outline, partial)) => {
             entry.modules = outline.modules;
@@ -269,11 +293,16 @@ fn parse_all(list: &[(String, String)], progress: &(dyn Fn(usize, usize) + Sync)
 /// Read and parse a whole project.
 pub fn build(root: &Path, generation: u64, progress: &(dyn Fn(usize, usize) + Sync)) -> ProjectModel {
     let started = Instant::now();
-    let files = parse_all(&sources(root), progress);
+    let (app, tests) = sources(root);
+    let files = parse_all(&app, progress);
+    // Tests after the app: queries about the design need only the app, and the
+    // band's progress counts the files that decide when queries can run.
+    let tests = parse_all(&tests, &|_, _| {});
     let mut model = ProjectModel {
         root: root.to_string_lossy().to_string(),
         generation,
         files,
+        tests,
         ..Default::default()
     };
     model.index();
@@ -301,13 +330,31 @@ impl Changes {
 pub fn refresh(old: &ProjectModel, generation: u64) -> Option<(ProjectModel, Changes)> {
     let started = Instant::now();
     let root = Path::new(&old.root);
-    let list = sources(root);
-    let previous: HashMap<&str, &FileEntry> = old.files.iter().map(|f| (f.path.as_str(), f)).collect();
-
+    let (app, tests) = sources(root);
     let mut changes = Changes::default();
+    let files = diff(&old.files, &app, &mut changes);
+    let tests = diff(&old.tests, &tests, &mut changes);
+    if changes.is_empty() {
+        return None;
+    }
+    let mut model = ProjectModel {
+        root: old.root.clone(),
+        generation,
+        files,
+        tests,
+        ..Default::default()
+    };
+    model.index();
+    model.ms = started.elapsed().as_millis();
+    Some((model, changes))
+}
+
+/// One list brought up to date: the unchanged kept, the changed and new parsed.
+fn diff(old: &[FileEntry], list: &[(String, String)], changes: &mut Changes) -> Vec<FileEntry> {
+    let previous: HashMap<&str, &FileEntry> = old.iter().map(|f| (f.path.as_str(), f)).collect();
     let mut keep = Vec::new();
     let mut todo = Vec::new();
-    for (path, rel) in &list {
+    for (path, rel) in list {
         match previous.get(path.as_str()) {
             Some(prev) if prev.stamp.is_some() && prev.stamp == stamp(path) => keep.push((*prev).clone()),
             Some(_) => {
@@ -321,21 +368,9 @@ pub fn refresh(old: &ProjectModel, generation: u64) -> Option<(ProjectModel, Cha
         }
     }
     let now: BTreeSet<&str> = list.iter().map(|(p, _)| p.as_str()).collect();
-    changes.removed = old.files.iter().filter(|f| !now.contains(f.path.as_str())).map(|f| f.rel.clone()).collect();
-    if changes.is_empty() {
-        return None;
-    }
-
+    changes.removed.extend(old.iter().filter(|f| !now.contains(f.path.as_str())).map(|f| f.rel.clone()));
     keep.extend(parse_all(&todo, &|_, _| {}));
-    let mut model = ProjectModel {
-        root: old.root.clone(),
-        generation,
-        files: keep,
-        ..Default::default()
-    };
-    model.index();
-    model.ms = started.elapsed().as_millis();
-    Some((model, changes))
+    keep
 }
 
 #[cfg(test)]
@@ -349,10 +384,15 @@ pub(crate) mod tests {
 
     /// A scratch copy of `shop`, optionally with `shop_changed` laid over it.
     pub fn shop(changed: bool) -> (tempdir::Dir, ProjectModel) {
+        shop_with(if changed { &["shop_changed"] } else { &[] })
+    }
+
+    /// `shop` with overlays laid over it, in order.
+    pub fn shop_with(overlays: &[&str]) -> (tempdir::Dir, ProjectModel) {
         let dir = tempdir::Dir::new();
         copy_tree(&fixture("shop"), dir.path());
-        if changed {
-            copy_tree(&fixture("shop_changed"), dir.path());
+        for o in overlays {
+            copy_tree(&fixture(o), dir.path());
         }
         let m = build(dir.path(), 1, &|_, _| {});
         (dir, m)
@@ -458,6 +498,32 @@ pub(crate) mod tests {
         let (m3, changes) = refresh(&m2, 3).expect("a file went");
         assert_eq!(changes.removed, vec!["lib/my_app/admin/refunds.ex"]);
         assert!(!m3.in_project("MyApp.Admin.Refunds"));
+    }
+
+    #[test]
+    fn tests_are_read_apart_with_what_they_call() {
+        let (_d, m) = shop(false);
+        let names: Vec<String> = m.all_tests().map(|(f, t)| format!("{} {:?} {} @{}", f.rel, t.describe, t.name, t.line)).collect();
+        assert_eq!(
+            names,
+            vec![
+                "test/my_app/billing_test.exs Some(\"charge/2\") captures and marks the invoice paid @11",
+                "test/my_app/billing_test.exs Some(\"charge/2\") a declined card returns its reason @15",
+                "test/my_app/billing_test.exs None an invoice starts unpaid @20",
+                "test/my_app/checkout_test.exs None completes an order @5",
+            ]
+        );
+        let (_, first) = m.all_tests().next().unwrap();
+        assert!(first.calls.iter().any(|c| c.module == "MyApp.Billing" && c.fun == "charge" && c.arity == 2));
+        // `build_invoice()` from the setup is followed and holds no call into the app.
+        assert!(first.calls.iter().all(|c| c.module != "MyApp.BillingTest"));
+    }
+
+    #[test]
+    fn sizes_count_every_clause() {
+        let (_d, m) = shop(false);
+        let decode = m.fns["MyApp.Gateway"].iter().find(|f| f.name == "decode").unwrap();
+        assert_eq!((decode.size, decode.clauses), (3, 3));
     }
 
     #[test]

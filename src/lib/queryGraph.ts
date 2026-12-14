@@ -10,7 +10,7 @@
 // Pure: strings and numbers in, markup and rows out — probed with esbuild, like
 // the rest of `src/lib`.
 
-import type { QItem, QOrigin, QSite, Ink } from "$lib/ipc";
+import type { QItem, QOrigin, QSite, QStep, QCycle, Ink } from "$lib/ipc";
 
 const esc = (s: string) =>
   s.replace(/[&<>"]/g, (c) => (c === "&" ? "&amp;" : c === "<" ? "&lt;" : c === ">" ? "&gt;" : "&quot;"));
@@ -25,7 +25,9 @@ export const fnId = (module: string, name: string, arity: number) => `${module}.
 /** The identity an item stands for in a graph — what a click pins. */
 export function pinOf(it: QItem): string {
   if (it.kind === "module") return it.module;
-  if (it.kind === "fn") return fnId(it.module, it.name, it.arity);
+  if (it.kind === "fn" || it.kind === "step") return fnId(it.module, it.name, it.arity);
+  if (it.kind === "test") return `test:${it.rel}:${it.line}`;
+  if (it.kind === "cycle") return it.modules.join(">");
   return it.out
     ? fnId(it.target.module, it.target.fun, it.target.arity)
     : it.caller
@@ -36,7 +38,9 @@ export function pinOf(it: QItem): string {
 /** A stable key per result, so a code change can ring what is new. */
 export function keyOf(it: QItem): string {
   if (it.kind === "site") return `${it.module}:${it.line}:${it.target.module}.${it.target.fun}`;
-  if (it.kind === "fn") return fnId(it.module, it.name, it.arity);
+  if (it.kind === "fn" || it.kind === "step") return fnId(it.module, it.name, it.arity);
+  if (it.kind === "test") return `${it.rel}:${it.line}`;
+  if (it.kind === "cycle") return it.modules.join(">");
   return it.module;
 }
 
@@ -104,6 +108,14 @@ export function listRows(items: QItem[], labels: Labels = {}): Row[] {
       const tag = it.how ?? (it.count != null ? `${it.count} call${it.count === 1 ? "" : "s"}` : null);
       return { at, branch: "", name: L(labels, it.module), full: it.module, where: fileOf(it.rel), whereFull: it.rel, tag, key: keyOf(it) };
     }
+    if (it.kind !== "fn") {
+      // Tests, cycles and steps are drawn by their own rows (QueryCell); this is
+      // the plain fallback.
+      const name = it.kind === "cycle" ? it.modules.map((m) => L(labels, m)).join(" → ") : it.kind === "test" ? it.name : `${L(labels, it.module)}.${it.name}/${it.arity}`;
+      const rel = it.kind === "cycle" ? "" : it.rel;
+      const line = it.kind === "cycle" ? 0 : it.line;
+      return { at, branch: "", name, full: name, where: rel ? `${fileOf(rel)}:${line}` : "", whereFull: rel ? `${rel}:${line}` : "", tag: null, key: keyOf(it) };
+    }
     return {
       at,
       branch: "",
@@ -111,10 +123,40 @@ export function listRows(items: QItem[], labels: Labels = {}): Row[] {
       full: `${it.module}.${it.name}/${it.arity}`,
       where: `${fileOf(it.rel)}:${it.line}`,
       whereFull: `${it.rel}:${it.line}`,
-      tag: it.private ? "private" : null,
+      tag: it.detail ?? (it.private ? "private" : null),
       key: keyOf(it),
     };
   });
+}
+
+/**
+ * A module in, a module-level answer out: the call sites grouped by the module
+ * on their far end — who calls, for `called_by()`; what is called, for
+ * `reaches()` — each with its count, opening into its sites. Calls a module
+ * makes to itself are not a dependency, and are left out.
+ */
+export interface ModuleGroup {
+  module: string;
+  label: string;
+  rel: string | null;
+  ink: Ink;
+  sites: { site: QSite; at: number }[];
+}
+export function moduleGroups(items: QItem[], labels: Labels): ModuleGroup[] {
+  const by = new Map<string, ModuleGroup>();
+  items.forEach((it, at) => {
+    if (it.kind !== "site" || it.target.module === it.module) return;
+    const module = it.out ? it.target.module : it.module;
+    let g = by.get(module);
+    if (!g) {
+      g = { module, label: L(labels, module), rel: it.out ? null : it.rel, ink: it.out ? it.target.ink : "app", sites: [] };
+      by.set(module, g);
+    }
+    g.sites.push({ site: it, at });
+  });
+  // Your app first, then libraries, then the standard library; by count within.
+  const rank: Record<Ink, number> = { app: 0, lib: 1, std: 2 };
+  return [...by.values()].sort((a, b) => rank[a.ink] - rank[b.ink] || b.sites.length - a.sites.length || a.label.localeCompare(b.label));
 }
 
 const shortId = (labels: Labels, id: string) => {
@@ -328,7 +370,12 @@ export function reachSvg(items: QItem[], origin: QOrigin, labels: Labels, fresh:
  * the rightmost column and its callers' callers walk out to the left; for
  * `reaches()` it is the leftmost.
  */
-export function chainSvg(items: QItem[], labels: Labels, fresh: Set<string>): string {
+export function chainSvg(
+  items: QItem[],
+  labels: Labels,
+  fresh: Set<string>,
+  marks?: Map<string, { word: string; verdict: string }>,
+): string {
   const sites = items.filter((i): i is QSite => i.kind === "site" && !!i.caller);
   if (!sites.length) return "";
   const out = sites[0].out;
@@ -416,10 +463,12 @@ export function chainSvg(items: QItem[], labels: Labels, fresh: Set<string>): st
       for (const r of g.rows) {
         const y = yOf.get(r.id) ?? 0;
         parts.push(
-          `<g class="fn${r.isNew ? " new" : ""}" data-node="${esc(r.id)}" data-mod="${esc(r.module)}" data-f="${esc(r.label)}" role="button" tabindex="0">`,
+          `<g class="fn${r.isNew ? " new" : ""}${marks?.get(r.id) ? " " + marks.get(r.id)!.verdict : ""}" data-node="${esc(r.id)}" data-mod="${esc(r.module)}" data-f="${esc(r.label)}" role="button" tabindex="0">`,
           `<rect class="fn-hit" x="${x + 5}" y="${y - 12}" width="${BW - 10}" height="24" rx="5"/>`,
           `<text class="fn-name" x="${x + 13}" y="${y + 4}"><title>${esc(r.label)}</title>${esc(fit(r.label, BW - (r.line != null && BW >= 150 ? 48 : 22), 7.6))}</text>`,
-          r.line != null && BW >= 150 ? `<text class="fn-line" x="${x + BW - 12}" y="${y + 4}" text-anchor="end">${r.line}</text>` : "",
+          marks?.get(r.id)
+            ? `<text class="fn-mark ${marks.get(r.id)!.verdict}" x="${x + BW - 12}" y="${y + 4}" text-anchor="end">${esc(marks.get(r.id)!.word)}</text>`
+            : r.line != null && BW >= 150 ? `<text class="fn-line" x="${x + BW - 12}" y="${y + 4}" text-anchor="end">${r.line}</text>` : "",
           `</g>`,
         );
         if (edges.some((e) => e.to === r.id)) parts.push(`<circle class="pierce" cx="${x}" cy="${y}" r="3.5"/>`);
@@ -445,4 +494,120 @@ export function through(edges: { from: string; to: string }[], id: string): Set<
   walk(id, true);
   walk(id, false);
   return lit;
+}
+
+// ---- module level -------------------------------------------------------------
+
+/**
+ * A module-level answer drawn: one node per module, the module asked about on
+ * its side — callers on the left of it, what it calls on the right — and a count
+ * on each line. No functions inside: that is the zoom a module question asks for.
+ */
+export function moduleSvg(groups: ModuleGroup[], origin: QOrigin, labels: Labels, out: boolean): string {
+  const W = 760, BW = 250, ROW = 34, X_MANY = out ? 440 : 40, X_ONE = out ? 40 : 470;
+  const H = Math.max(groups.length * ROW + 30, 90);
+  const yOne = H / 2;
+  const parts: string[] = [];
+  groups.forEach((g, i) => {
+    const y = 15 + i * ROW + ROW / 2;
+    const [x1, y1, x2, y2] = out ? [X_ONE + BW, yOne, X_MANY, y] : [X_MANY + BW, y, X_ONE, yOne];
+    const c = (x2 - x1) * 0.5;
+    parts.push(
+      `<path class="edge ${g.ink}" data-from="${esc(out ? origin.module : g.module)}" data-to="${esc(out ? g.module : origin.module)}" d="M${x1},${y1} C${x1 + c},${y1} ${x2 - c},${y2} ${x2 - 2},${y2}"/>`,
+    );
+  });
+  groups.forEach((g, i) => {
+    const y = 15 + i * ROW + ROW / 2;
+    const n = g.sites.length;
+    parts.push(
+      `<g class="fn" data-node="${esc(g.module)}" data-mod="${esc(g.module)}" data-f="" role="button" tabindex="0">`,
+      `<rect class="bound${g.ink === "app" ? "" : " ext"}" x="${X_MANY}" y="${y - 13}" width="${BW}" height="26" rx="7"/>`,
+      `<text class="fn-name" x="${X_MANY + 12}" y="${y + 4}"><title>${esc(g.module)}</title>${esc(fit(g.label, BW - 70, 7.6))}</text>`,
+      `<text class="fn-line" x="${X_MANY + BW - 10}" y="${y + 4}" text-anchor="end">${n} call${n === 1 ? "" : "s"}</text></g>`,
+    );
+  });
+  const one = L(labels, origin.module);
+  parts.push(
+    `<g class="fn" data-node="${esc(origin.module)}" data-mod="${esc(origin.module)}" data-f="" role="button" tabindex="0">`,
+    `<rect class="bound" x="${X_ONE}" y="${yOne - 15}" width="${BW}" height="30" rx="8" style="stroke-width:2"/>`,
+    `<text class="fn-name" x="${X_ONE + 12}" y="${yOne + 4}" style="font-weight:600"><title>${esc(origin.module)}</title>${esc(fit(one, BW - 24, 7.6))}</text></g>`,
+  );
+  return `<svg class="reach" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${parts.join("")}</svg>`;
+}
+
+// ---- a flow's steps -------------------------------------------------------------
+
+/**
+ * `signals()` as the chain diagram: one column per hop, each step marked with
+ * what it records — a metric, a log, a trace — the quiet ones faint and the blind
+ * ones in amber.
+ */
+export function stepsSvg(items: QItem[], labels: Labels): string {
+  const steps = items.filter((i): i is QStep => i.kind === "step");
+  if (!steps.length) return "";
+  const byId = new Map(steps.map((s) => [fnId(s.module, s.name, s.arity), s]));
+  const pseudo: QSite[] = [];
+  for (const s of steps) {
+    if (!s.parent) continue;
+    const p = byId.get(s.parent);
+    if (!p) continue;
+    pseudo.push({
+      kind: "site",
+      module: p.module,
+      path: p.path,
+      rel: p.rel,
+      line: p.line,
+      caller: { name: p.name, arity: p.arity, line: p.line, end: p.end },
+      target: { module: s.module, fun: s.name, arity: s.arity, inProject: true, ink: "app", path: s.path, line: s.line, end: s.end },
+      out: true,
+      hop: s.hop - 1,
+    });
+  }
+  const marks = new Map(
+    steps.map((s) => {
+      const kinds = [...new Set(s.signals.map((x) => x.kind))];
+      const word = s.verdict === "blind" ? "blind" : s.verdict === "quiet" ? "quiet" : kinds.join(" · ");
+      return [fnId(s.module, s.name, s.arity), { word, verdict: s.verdict }];
+    }),
+  );
+  if (!pseudo.length) {
+    // One step: nothing calls on.
+    const s = steps[0];
+    const m = marks.get(fnId(s.module, s.name, s.arity))!;
+    return `<svg class="reach" viewBox="0 0 400 70"><g class="fn ${m.verdict}"><rect class="bound" x="20" y="20" width="360" height="30" rx="8"/><text class="fn-name" x="32" y="40">${esc(L(labels, s.module))}.${esc(s.name)}/${s.arity}</text><text class="fn-mark ${m.verdict}" x="368" y="40" text-anchor="end">${esc(m.word)}</text></g></svg>`;
+  }
+  return chainSvg(pseudo, labels, new Set(), marks);
+}
+
+// ---- a cycle --------------------------------------------------------------------
+
+/** One loop of modules, round a ring, each link's call on its line. */
+export function cycleSvg(c: QCycle, labels: Labels): string {
+  const n = c.modules.length;
+  const W = 760, H = Math.max(220, 120 + n * 20), cx = W / 2, cy = H / 2, rx = 230, ry = H / 2 - 40, bw = 180, bh = 30;
+  const pos = c.modules.map((_, i) => {
+    const a = -Math.PI / 2 + (i / n) * Math.PI * 2;
+    return { x: cx + Math.cos(a) * rx, y: cy + Math.sin(a) * ry };
+  });
+  const parts = [
+    `<defs><marker id="cyc-arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path class="head-cyc" d="M0 0 L8 4 L0 8z"/></marker></defs>`,
+  ];
+  c.modules.forEach((m, i) => {
+    const a = pos[i], b = pos[(i + 1) % n];
+    const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1, ux = dx / len, uy = dy / len;
+    const t = Math.min(Math.abs(bw / 2 / (ux || 1e-6)), Math.abs(bh / 2 / (uy || 1e-6))) + 4;
+    const x1 = a.x + ux * t, y1 = a.y + uy * t, x2 = b.x - ux * t, y2 = b.y - uy * t;
+    const mx = (x1 + x2) / 2 - uy * 30, my = (y1 + y2) / 2 + ux * 30;
+    const call = c.calls[i];
+    parts.push(`<path class="edge cyc lit" data-from="${esc(m)}" data-to="${esc(c.modules[(i + 1) % n])}" marker-end="url(#cyc-arr)" d="M${x1},${y1} Q${mx},${my} ${x2},${y2}"/>`);
+    if (call) parts.push(`<text class="edge-label" x="${mx}" y="${my}" text-anchor="middle">${esc(call.target.fun)}/${call.target.arity}</text>`);
+  });
+  c.modules.forEach((m, i) => {
+    const p = pos[i];
+    parts.push(
+      `<g class="fn" data-node="${esc(m)}" data-mod="${esc(m)}" data-f="" role="button" tabindex="0"><rect class="bound" x="${p.x - bw / 2}" y="${p.y - bh / 2}" width="${bw}" height="${bh}" rx="8"/>`,
+      `<text class="fn-name" x="${p.x}" y="${p.y + 4}" text-anchor="middle"><title>${esc(m)}</title>${esc(fit(L(labels, m), bw - 20, 7.6))}</text></g>`,
+    );
+  });
+  return `<svg class="reach" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${parts.join("")}</svg>`;
 }

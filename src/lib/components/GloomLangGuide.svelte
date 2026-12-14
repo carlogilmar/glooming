@@ -15,7 +15,14 @@
     ["Who talks to the database, and how much?", "MyApp.Repo |> called_by() |> modules()"],
     ["Every function following a convention", 'functions(named: "handle_*")'],
     ["Every controller", 'modules(named: "*Controller")'],
-    ["Does the web layer stay out of the Repo?", "MyApp.Repo |> called_by() |> within(MyAppWeb) |> expect_none()"],
+    ["Does the web layer stay out of the Repo?", "MyAppWeb |> reaches() |> within(MyApp.Repo) |> expect_none()"],
+    ["Which tests call this?", "Billing.charge/2 |> unit_tests(depth: 2)"],
+    ["What does no test call?", "MyApp.Billing |> untested()"],
+    ["What could be private?", "MyApp.Billing |> only_called_inside()"],
+    ["Where are the biggest functions?", "MyApp |> largest(5)"],
+    ["Do modules call each other in a loop?", "MyApp |> cycles()"],
+    ["What does a part of the app need from the rest?", "MyApp.Subscriptions |> reaches() |> outside(MyApp.Subscriptions)"],
+    ["If this flow runs in production, what will I see?", "RenewalCron.perform/1 |> signals(depth: 4)"],
   ];
 
   const esc = (s: string) => s.replace(/[&<>"]/g, (c) => (c === "&" ? "&amp;" : c === "<" ? "&lt;" : c === ">" ? "&gt;" : "&quot;"));

@@ -730,3 +730,16 @@ said). Q3 makes each a test. Sites are written `caller @ file:line`.
 - **A watcher**, if the second-monitor case is real.
 - **Export** — the fence travels as text and resolves on any checkout of the same
   repository; nothing extra is needed, but it is worth saying when export returns.
+
+### Stage one (2026-12)
+
+Built from `mockup/ask-stage1.html`: `unit_tests`, `untested`,
+`only_called_inside`, `largest`, `cycles`, `outside`, `signals`, callbacks in
+`used_by`, module-level answers, namespaces as a starting point, and one rule
+for what every step about functions takes. Each answer is pinned in
+`query/tests.rs` against `shop` and its overlays. `CLAUDE.md` (*Gloom-lang*) has
+the detail. Left for later, deliberately: Phoenix (routes, `entry_points`),
+Ecto (schemas, associations), Oban (`enqueued_by`), and reading
+`Telemetry.Metrics` definitions — each a slice through the parser, the Woop and
+the language together.
+

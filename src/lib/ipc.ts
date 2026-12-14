@@ -367,7 +367,7 @@ export const projectIndex = (path: string) =>
 // The project model is built and queried in Rust; these are its shapes. See
 // `src-tauri/src/query/mod.rs`.
 
-export type QueryKind = "fnref" | "modref" | "sites" | "modules" | "functions" | "verdict";
+export type QueryKind = "fnref" | "modref" | "sites" | "modules" | "functions" | "verdict" | "tests" | "cycles" | "steps";
 export type Ink = "app" | "lib" | "std";
 
 export interface QFnAt {
@@ -410,6 +410,8 @@ export interface QModule {
   line: number;
   how: "use" | "@behaviour" | null;
   count: number | null;
+  /** `used_by()` of a behaviour the project defines: each callback, defined or missing. */
+  callbacks: { name: string; arity: number; line: number | null; declared: number }[] | null;
 }
 
 export interface QFn {
@@ -422,9 +424,58 @@ export interface QFn {
   line: number;
   end: number;
   private: boolean;
+  /** Lines, every clause counted. */
+  size: number;
+  clauses: number;
+  /** Why it is here — `called by charge/2`. */
+  detail: string | null;
 }
 
-export type QItem = QSite | QModule | QFn;
+export interface QTest {
+  kind: "test";
+  module: string;
+  path: string;
+  rel: string;
+  describe: string | null;
+  name: string;
+  line: number;
+  end: number;
+  hop: number;
+  /** The function it reaches it through, when `hop` > 1. */
+  via: string | null;
+}
+
+export interface QCycle {
+  kind: "cycle";
+  modules: string[];
+  /** One call per link of the loop, in order. */
+  calls: QSite[];
+}
+
+export interface QSignal {
+  kind: "metric" | "log" | "trace";
+  level: string | null;
+  text: string;
+  line: number;
+}
+
+export interface QStep {
+  kind: "step";
+  module: string;
+  path: string;
+  rel: string;
+  name: string;
+  arity: number;
+  line: number;
+  end: number;
+  hop: number;
+  parent: string | null;
+  verdict: "visible" | "quiet" | "blind";
+  signals: QSignal[];
+  outside: string[];
+}
+
+export type QItem = QSite | QModule | QFn | QTest | QCycle | QStep;
 
 export interface QOrigin {
   module: string;
@@ -450,6 +501,12 @@ export interface Answer {
   skipped: number;
   error: { message: string; start: number; end: number } | null;
   generation: number;
+  /** `module`: a module went into called_by()/reaches() — read by module. */
+  level: "module" | null;
+  /** untested(): how many public functions were asked about. */
+  total: number | null;
+  /** How a list of functions is read: ranked, untested, inside. */
+  shape: "ranked" | "untested" | "inside" | null;
 }
 
 export interface QToken {

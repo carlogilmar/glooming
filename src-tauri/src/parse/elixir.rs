@@ -16,8 +16,8 @@
 
 use super::kinds;
 use super::{
-    Call, Dep, DepKind, FileKind, FnInfo, ModuleInfo, Outline, Range, RemoteFn, Use, UseHow,
-    Visibility,
+    Call, CallbackDef, Dep, DepKind, FileKind, FnInfo, ModuleInfo, Outline, Range, RemoteFn,
+    TestFacts, Use, UseHow, Visibility,
 };
 use std::collections::HashMap;
 use crate::error::{AppError, AppResult};
@@ -142,6 +142,7 @@ fn module_from_call(node: Node, src: &str) -> Option<ModuleInfo> {
     collect_calls(body, &mut cx);
     let (calls, unfollowed) = (cx.calls, cx.unfollowed);
     let uses = collect_uses(body, src, &table);
+    let callbacks = collect_callbacks(body, src);
 
     // A behaviour with a view of its own. Broadway is the first.
     let behaviour = super::broadway::uses_broadway(body, src)
@@ -158,7 +159,190 @@ fn module_from_call(node: Node, src: &str) -> Option<ModuleInfo> {
         calls,
         uses,
         unfollowed,
+        callbacks,
     })
+}
+
+/// `@callback charge(t, opts) :: result` — name and arity, from the head on the
+/// left of the `::`.
+fn collect_callbacks(body: Node, src: &str) -> Vec<CallbackDef> {
+    let mut out = Vec::new();
+    let mut cursor = body.walk();
+    for child in body.named_children(&mut cursor) {
+        if child.kind() == "block" {
+            out.extend(collect_callbacks(child, src));
+            continue;
+        }
+        if attribute_name(child, src).as_deref() != Some("callback") {
+            continue;
+        }
+        let Some(spec) = field_or_nth(child, "operand", 0).and_then(arguments_of).and_then(|a| a.named_child(0)) else { continue };
+        let head = if spec.kind() == "binary_operator" { spec.named_child(0) } else { Some(spec) };
+        let Some(head) = head else { continue };
+        let (name, arity) = match head.kind() {
+            "call" => match call_target(head, src) {
+                Some(n) => (n, count_args(head, src).0),
+                None => continue,
+            },
+            "identifier" => (text(head, src).to_string(), 0),
+            _ => continue,
+        };
+        out.push(CallbackDef { name, arity, line: line_of(child) });
+    }
+    out
+}
+
+// ------------------------------------------------------------------ tests ---
+
+/// Every `test` in a suite, with the calls it makes. Own body, then the setups
+/// in scope (module, then its describe), then any local helper those call —
+/// followed through, so a test that calls `build_invoice()` which calls
+/// `Billing.charge/2` counts as calling it.
+pub fn test_facts(source: &str) -> Vec<TestFacts> {
+    let mut parser = Parser::new();
+    if parser.set_language(&tree_sitter_elixir::LANGUAGE.into()).is_err() {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(source, None) else { return Vec::new() };
+    let mut out = Vec::new();
+    fn modules<'a>(node: Node<'a>, src: &str, out: &mut Vec<Node<'a>>) {
+        if node.kind() == "call" && call_target(node, src).as_deref() == Some("defmodule") {
+            out.push(node);
+            return;
+        }
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            modules(ch, src, out);
+        }
+    }
+    let mut mods = Vec::new();
+    modules(tree.root_node(), source, &mut mods);
+    for m in mods {
+        let Some(name) = arguments_of(m).and_then(|a| a.named_child(0)).map(|n| text(n, source).to_string()) else { continue };
+        let Some(body) = do_block(m) else { continue };
+        let table = alias_table(body, source);
+        let mut functions = Vec::new();
+        let mut refs = Vec::new();
+        collect_functions(body, source, &mut functions, &mut refs);
+        let mut cx = CallCx { src: source, table: &table, current: &name, locals: &functions, calls: Vec::new(), unfollowed: 0 };
+        collect_calls(body, &mut cx);
+        let helpers = cx.calls;
+        let mut suite = Suite { src: source, table: &table, module: &name, locals: &functions, helpers: &helpers, out: &mut out };
+        suite.walk(body, None, &[]);
+    }
+    out
+}
+
+struct Suite<'a, 'o> {
+    src: &'a str,
+    table: &'a HashMap<String, String>,
+    module: &'a str,
+    locals: &'a [FnInfo],
+    helpers: &'a [Call],
+    out: &'o mut Vec<TestFacts>,
+}
+
+impl Suite<'_, '_> {
+    /// Calls written anywhere under `node`, as the test module sees them.
+    fn calls_in(&self, node: Node, skip_first_arg: bool) -> Vec<Call> {
+        let mut cx = CallCx { src: self.src, table: self.table, current: self.module, locals: self.locals, calls: Vec::new(), unfollowed: 0 };
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if child.kind() == "arguments" && skip_first_arg {
+                let mut ac = child.walk();
+                for (i, arg) in child.named_children(&mut ac).enumerate() {
+                    if i > 0 {
+                        walk_calls(arg, "test", &mut cx);
+                    }
+                }
+            } else if child.kind() != "identifier" {
+                walk_calls(child, "test", &mut cx);
+            }
+        }
+        cx.calls
+    }
+
+    /// `setup do … end`, `setup :name`, `setup [:a, :b]` — the calls they make.
+    fn setup_calls(&self, node: Node) -> Vec<Call> {
+        let mut calls = self.calls_in(node, false);
+        // A named setup is a local function: its calls come in through the helpers.
+        if let Some(arg) = arguments_of(node).and_then(|a| a.named_child(0)) {
+            let mut names = Vec::new();
+            if arg.kind() == "atom" {
+                names.push(text(arg, self.src).trim_start_matches(':').to_string());
+            } else if arg.kind() == "list" {
+                let mut c = arg.walk();
+                for a in arg.named_children(&mut c).filter(|a| a.kind() == "atom") {
+                    names.push(text(a, self.src).trim_start_matches(':').to_string());
+                }
+            }
+            for n in names {
+                if let Some(f) = self.locals.iter().find(|f| f.name == n) {
+                    calls.push(Call { caller: "setup".into(), module: self.module.to_string(), fun: f.name.clone(), arity: f.arity, line: line_of(arg), arg: None });
+                }
+            }
+        }
+        calls
+    }
+
+    fn walk(&mut self, body: Node, describe: Option<String>, inherited: &[Call]) {
+        // Setups first: they apply to every test in scope, wherever they are written.
+        let mut scope: Vec<Call> = inherited.to_vec();
+        let mut cursor = body.walk();
+        let children: Vec<Node> = body.named_children(&mut cursor).collect();
+        for child in &children {
+            if child.kind() == "call" && matches!(call_target(*child, self.src).as_deref(), Some("setup") | Some("setup_all")) {
+                scope.extend(self.setup_calls(*child));
+            }
+        }
+        for child in children {
+            if child.kind() == "block" {
+                self.walk(child, describe.clone(), &scope);
+                continue;
+            }
+            if child.kind() != "call" {
+                continue;
+            }
+            match call_target(child, self.src).as_deref() {
+                Some("describe") => {
+                    let name = arguments_of(child).and_then(|a| a.named_child(0)).map(|n| unquote(text(n, self.src)));
+                    if let Some(b) = do_block(child) {
+                        self.walk(b, name, &scope);
+                    }
+                }
+                Some("test") => {
+                    let name = arguments_of(child).and_then(|a| a.named_child(0)).map(|n| unquote(text(n, self.src))).unwrap_or_default();
+                    let mut calls = self.calls_in(child, true);
+                    calls.extend(scope.iter().cloned());
+                    let range = Range::of(child);
+                    let calls = self.follow(calls);
+                    self.out.push(TestFacts { module: self.module.to_string(), describe: describe.clone(), name, line: range.start, end: range.end, calls });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Through the file's own helpers: a call to a local function is replaced by
+    /// what that function calls, until nothing local is left.
+    fn follow(&self, calls: Vec<Call>) -> Vec<Call> {
+        let mut out = Vec::new();
+        let mut todo = calls;
+        let mut seen = std::collections::HashSet::new();
+        while let Some(c) = todo.pop() {
+            if c.module != self.module {
+                out.push(c);
+                continue;
+            }
+            let sig = format!("{}/{}", c.fun, c.arity);
+            if !seen.insert(sig.clone()) {
+                continue;
+            }
+            todo.extend(self.helpers.iter().filter(|h| h.caller == sig).cloned());
+        }
+        out.sort_by_key(|c| c.line);
+        out
+    }
 }
 
 // ----------------------------------------------------------------- calls ---
@@ -285,12 +469,23 @@ fn visit_call(node: Node, caller: &str, cx: &mut CallCx) {
         } else {
             call_arity(node, cx.src) as u8
         };
+        // The first argument is kept for the calls that say something in
+        // production: the event's name, the log's message, the span's name.
+        let says = module == ":telemetry" || module == "Logger" || module.ends_with("Tracer");
+        let arg = says
+            .then(|| arguments_of(node).and_then(|a| a.named_child(0)))
+            .flatten()
+            .map(|a| {
+                let t = text(a, cx.src).split_whitespace().collect::<Vec<_>>().join(" ");
+                if t.chars().count() > 80 { format!("{}…", t.chars().take(79).collect::<String>()) } else { t }
+            });
         cx.calls.push(Call {
             caller: caller.to_string(),
             module,
             fun: text(right, cx.src).to_string(),
             arity,
             line: line_of(node),
+            arg,
         });
         return;
     }
@@ -315,6 +510,7 @@ fn push_local(name: &str, arity: u8, line: u32, caller: &str, cx: &mut CallCx) {
             fun: f.name.clone(),
             arity: f.arity,
             line,
+            arg: None,
         });
     }
 }

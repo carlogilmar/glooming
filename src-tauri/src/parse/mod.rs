@@ -145,6 +145,30 @@ pub struct ModuleInfo {
     /// caller must never read as proof that there is none.
     #[serde(skip)]
     pub unfollowed: u32,
+    /// `@callback name(…) :: …` — what a behaviour asks of its implementers.
+    #[serde(skip)]
+    pub callbacks: Vec<CallbackDef>,
+}
+
+/// One `@callback` of a behaviour module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallbackDef {
+    pub name: String,
+    pub arity: u8,
+    pub line: u32,
+}
+
+/// One `test "…"` of a suite, with every call it makes — its own body's, its
+/// `setup`s' (module and describe), and those of the file's local helpers it
+/// calls, followed through. What `unit_tests()` and `untested()` read.
+#[derive(Debug, Clone)]
+pub struct TestFacts {
+    pub module: String,
+    pub describe: Option<String>,
+    pub name: String,
+    pub line: u32,
+    pub end: u32,
+    pub calls: Vec<Call>,
 }
 
 /// One call in a function body, with the alias table applied.
@@ -161,6 +185,10 @@ pub struct Call {
     pub fun: String,
     pub arity: u8,
     pub line: u32,
+    /// The first argument as written — kept only for the calls that SAY
+    /// something in production (`:telemetry`, `Logger`, a tracer), because the
+    /// event's name or the log's message is what `signals()` shows.
+    pub arg: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

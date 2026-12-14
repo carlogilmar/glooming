@@ -4,7 +4,7 @@
 
 use super::complete::analyze;
 use super::*;
-use crate::model::tests::shop;
+use crate::model::tests::{shop, shop_with};
 
 fn short(i: &Item) -> String {
     match i {
@@ -24,6 +24,17 @@ fn short(i: &Item) -> String {
             format!("{}{how}{n}", m.module)
         }
         Item::Fn(f) => format!("{}.{}/{}", f.module, f.name, f.arity),
+        Item::Test(t) => format!(
+            "{} {}{} @{}:{}{}",
+            t.module,
+            t.describe.as_ref().map(|d| format!("› {d} › ")).unwrap_or_default(),
+            t.name,
+            t.rel.rsplit('/').next().unwrap_or(""),
+            t.line,
+            t.via.as_ref().map(|v| format!(" via {v}")).unwrap_or_default()
+        ),
+        Item::Cycle(c) => c.modules.join(" → "),
+        Item::Step(st) => format!("{} {}.{}/{}", st.verdict, st.module, st.name, st.arity),
     }
 }
 
@@ -223,11 +234,17 @@ fn completion_offers_what_fits() {
     let (_d, m) = shop(false);
     let labels = |t: &str| analyze(&m, t, t.encode_utf16().count()).options.iter().map(|o| o.label.clone()).collect::<Vec<_>>();
     // A function gets what a function can do; a module, what a module can.
-    assert_eq!(labels("MyApp.Billing.charge/2 |> "), vec!["called_by()", "reaches()"]);
-    assert_eq!(labels("Oban.Worker |> "), vec!["called_by()", "reaches()", "used_by()", "functions()"]);
-    assert_eq!(labels("MyApp.Repo |> called_by() |> "), vec!["functions()", "modules()", "within(…)", "expect_none()"]);
+    assert_eq!(labels("MyApp.Billing.charge/2 |> "), vec!["called_by()", "reaches()", "unit_tests()", "untested()", "only_called_inside()", "largest()", "signals()"]);
+    assert_eq!(labels("MyApp.Billing.charge/2 |> u"), vec!["unit_tests()", "untested()"]);
+    // A module gets what a module can do — including what its functions can.
+    let module_steps = labels("Oban.Worker |> ");
+    for s in ["called_by()", "reaches()", "used_by()", "functions()", "modules()", "untested()", "largest()", "cycles()"] {
+        assert!(module_steps.contains(&s.to_string()), "{s} missing from {module_steps:?}");
+    }
+    assert!(!module_steps.contains(&"within(…)".to_string()));
+    assert_eq!(labels("MyApp.Repo |> called_by() |> "), vec!["functions()", "modules()", "within(…)", "outside(…)", "expect_none()"]);
     assert_eq!(labels("MyApp.Billing |> functions("), vec!["named: \"…\""]);
-    assert_eq!(labels("Oban.Worker |> u"), vec!["used_by()"]);
+    assert_eq!(labels("Oban.Worker |> u"), vec!["used_by()", "unit_tests()", "untested()"]);
     assert_eq!(labels("MyApp.Billing.ch"), vec!["Billing.charge/2"]);
     assert!(labels("Bill").contains(&"Billing".to_string()));
     assert!(labels("x |> called_by() |> within(Work").contains(&"MyApp.Workers".to_string()));
@@ -275,4 +292,172 @@ fn modules_and_functions_by_name_anywhere() {
 fn calls_is_gone_and_says_what_replaced_it() {
     let (_d, m) = shop(false);
     assert_eq!(error(&m, "MyApp.Checkout.complete/1 |> calls()"), "No step `calls()` — did you mean `reaches()`?");
+}
+
+// ---- stage one ---------------------------------------------------------------
+
+#[test]
+fn the_tests_that_call_it() {
+    let (_d, m) = shop(false);
+    assert_eq!(
+        ask(&m, "MyApp.Billing.charge/2 |> unit_tests()"),
+        sorted(&[
+            "MyApp.BillingTest › charge/2 › captures and marks the invoice paid @billing_test.exs:11",
+            "MyApp.BillingTest › charge/2 › a declined card returns its reason @billing_test.exs:15",
+        ])
+    );
+    let a = run(&m, "MyApp.Billing.charge/2 |> unit_tests(depth: 2)");
+    assert_eq!(a.depth, 2);
+    assert!(ask(&m, "MyApp.Billing.charge/2 |> unit_tests(depth: 2)")
+        .contains(&"MyApp.CheckoutTest completes an order @checkout_test.exs:5 via MyApp.Checkout.complete/1".to_string()));
+    // A module: the tests that call any of its functions.
+    assert_eq!(ask(&m, "MyApp.Checkout |> unit_tests()"), sorted(&["MyApp.CheckoutTest completes an order @checkout_test.exs:5"]));
+}
+
+#[test]
+fn what_no_test_calls_from_a_module_a_namespace_or_one_function() {
+    let (_d, m) = shop(false);
+    let a = run(&m, "MyApp.Billing |> untested()");
+    assert_eq!(a.total, Some(3));
+    assert_eq!(ask(&m, "MyApp.Billing |> untested()"), sorted(&["MyApp.Billing.explain/1", "MyApp.Billing.mark_paid/2"]));
+    assert!(ask(&m, "MyApp.Billing.charge/2 |> untested()").is_empty());
+    // A namespace is every function under it; the tested ones drop out.
+    let all = ask(&m, "MyApp |> untested()");
+    assert!(all.contains(&"MyApp.Gateway.capture/2".to_string()) && !all.contains(&"MyApp.Billing.charge/2".to_string()));
+}
+
+#[test]
+fn public_but_only_used_at_home() {
+    let (_d, m) = shop(false);
+    let a = run(&m, "MyApp.Billing |> only_called_inside()");
+    let v: Vec<String> = a.items.iter().map(|i| match i {
+        Item::Fn(f) => format!("{}/{} {}", f.name, f.arity, f.detail.clone().unwrap_or_default()),
+        _ => unreachable!(),
+    }).collect();
+    assert_eq!(v, vec!["mark_paid/2 called by charge/2", "explain/1 called by charge/2"]);
+}
+
+#[test]
+fn the_biggest_functions_anywhere_or_in_one_module() {
+    let (_d, m) = shop(false);
+    let a = run(&m, "MyApp.Billing |> largest(2)");
+    let v: Vec<String> = a.items.iter().map(|i| match i {
+        Item::Fn(f) => format!("{}/{} {}", f.name, f.arity, f.size),
+        _ => unreachable!(),
+    }).collect();
+    assert_eq!(v, vec!["charge/2 8", "mark_paid/2 5"]);
+    assert_eq!(run(&m, "MyApp |> largest()").items.len(), 5);
+    assert_eq!(error(&m, "MyApp |> largest(x)"), "`largest()` takes how many — `largest(5)`.");
+}
+
+#[test]
+fn a_namespace_and_everything_under_a_module() {
+    let (_d, m) = shop(false);
+    assert_eq!(
+        ask(&m, "MyApp.Subscriptions |> modules()"),
+        sorted(&["MyApp.Subscriptions.Plan", "MyApp.Subscriptions.Renewal", "MyApp.Subscriptions.Scheduler"])
+    );
+    assert_eq!(ask(&m, "MyApp.Billing |> modules()"), sorted(&["MyApp.Billing", "MyApp.Billing.Invoice"]));
+    assert_eq!(kind_of(&m, "MyApp.Subscriptions"), Some(Kind::Modules));
+}
+
+#[test]
+fn a_module_in_is_a_module_level_answer_and_modules_follow_the_far_end() {
+    let (_d, m) = shop(false);
+    assert_eq!(run(&m, "MyApp.Billing |> called_by()").level, Some("module"));
+    assert_eq!(run(&m, "MyApp.Billing.charge/2 |> called_by()").level, None);
+    assert_eq!(run(&m, "MyApp.Billing |> called_by() |> modules()").level, None);
+    // reaches() |> modules() is what it depends on — the called, not itself.
+    assert_eq!(ask(&m, "MyApp.Billing |> reaches() |> modules()"), sorted(&["MyApp.Billing.Invoice x1", "MyApp.Gateway x1", "MyApp.Repo x1"]));
+    assert_eq!(
+        ask(&m, "MyApp.Billing |> called_by() |> modules()"),
+        sorted(&["MyApp.Checkout x1", "MyApp.Subscriptions.Renewal x1", "MyApp.Workers.RetryCharge x1", "MyAppWeb.InvoiceController x1"])
+    );
+}
+
+#[test]
+fn what_crosses_a_boundary() {
+    let (_d, m) = shop(false);
+    assert_eq!(
+        ask(&m, "MyApp.Subscriptions |> reaches() |> outside(MyApp.Subscriptions)"),
+        sorted(&[
+            "Ecto.Query.where/3 @my_app/subscriptions/scheduler.ex:10",
+            "Enum.each/2 @my_app/subscriptions/scheduler.ex:7",
+            "MyApp.Billing.charge/2 @my_app/subscriptions/renewal.ex:8",
+            "MyApp.Repo.all/1 @my_app/subscriptions/scheduler.ex:6",
+        ])
+    );
+    assert_eq!(
+        ask(&m, "MyApp.Subscriptions |> called_by() |> outside(MyApp.Subscriptions)"),
+        sorted(&["MyApp.Workers.RenewalCron.perform/1 @my_app/workers/renewal_cron.ex:7"])
+    );
+    // within() looks at the far end too: the claim reads as it should.
+    assert_eq!(run(&m, "MyAppWeb |> reaches() |> within(MyApp.Repo) |> expect_none()").holds, Some(false));
+}
+
+#[test]
+fn modules_that_call_each_other_in_a_loop() {
+    let (_d, m) = shop(false);
+    assert!(ask(&m, "MyApp |> cycles()").is_empty());
+    assert_eq!(run(&m, "MyApp |> cycles() |> expect_none()").holds, Some(true));
+    let (_d2, looped) = shop_with(&["shop_cycle"]);
+    assert_eq!(ask(&looped, "MyApp |> cycles()"), vec!["MyApp.Billing → MyApp.Gateway"]);
+    let a = run(&looped, "MyApp |> cycles()");
+    let Item::Cycle(c) = &a.items[0] else { unreachable!() };
+    assert_eq!(c.calls.iter().map(|s| format!("{}.{}", s.target.module, s.target.fun)).collect::<Vec<_>>(), vec!["MyApp.Gateway.capture", "MyApp.Billing.explain"]);
+}
+
+#[test]
+fn implementers_and_their_callbacks() {
+    let (_d, m) = shop_with(&["shop_behaviour"]);
+    let a = run(&m, "MyApp.PaymentProvider |> used_by()");
+    let v: Vec<String> = a.items.iter().map(|i| match i {
+        Item::Module(x) => format!(
+            "{} {}",
+            x.module,
+            x.callbacks.as_ref().unwrap().iter().map(|c| format!("{}/{}{}", c.name, c.arity, if c.line.is_some() { "✓" } else { "✗" })).collect::<Vec<_>>().join(" ")
+        ),
+        _ => unreachable!(),
+    }).collect();
+    // The incomplete one first.
+    assert_eq!(v, vec!["MyApp.Gateway capture/2✓ refund/2✗", "MyApp.FakeGateway capture/2✓ refund/2✓"]);
+    // An external behaviour has no known callbacks: the plain list.
+    let (_d2, plain) = shop(false);
+    let Item::Module(x) = &run(&plain, "Oban.Worker |> used_by()").items[0] else { unreachable!() };
+    assert!(x.callbacks.is_none());
+}
+
+#[test]
+fn what_a_flow_records_and_where_it_is_blind() {
+    let (_d, m) = shop_with(&["shop_signals"]);
+    let a = run(&m, "MyApp.Workers.RenewalCron.perform/1 |> signals(depth: 4)");
+    assert_eq!(a.status, "ok", "{:?}", a.error);
+    let steps: Vec<String> = a.items.iter().map(|i| match i {
+        Item::Step(s) => format!(
+            "{} {}.{}/{} [{}]{}",
+            s.verdict,
+            s.module.rsplit('.').next().unwrap(),
+            s.name,
+            s.arity,
+            s.signals.iter().map(|x| format!("{}{} {}", x.kind, x.level.as_ref().map(|l| format!("·{l}")).unwrap_or_default(), x.text)).collect::<Vec<_>>().join("; "),
+            if s.outside.is_empty() { String::new() } else { format!(" outside: {}", s.outside.join(", ")) }
+        ),
+        _ => unreachable!(),
+    }).collect();
+    assert_eq!(
+        steps,
+        vec![
+            "visible RenewalCron.perform/1 [trace \"subscriptions.renew\"]",
+            "visible Scheduler.renew_due/1 [log·info \"renewing #{length(subscriptions)} subscriptions\"] outside: MyApp.Repo.all",
+            "blind Scheduler.due_query/1 [] outside: Ecto.Query.where",
+            "quiet Renewal.renew/1 []",
+            "quiet Plan.next_invoice/1 []",
+            "visible Billing.charge/2 [metric [:my_app, :billing, :charge]]",
+            "quiet Billing.to_cents/1 []",
+            // decode/1 is a fifth hop: past depth 4.
+            "blind Gateway.capture/2 [] outside: Req.post",
+            "blind Billing.mark_paid/2 [] outside: MyApp.Repo.update",
+            "visible Billing.explain/1 [log·error \"charge failed: #{inspect(reason)}\"]",
+        ]
+    );
 }

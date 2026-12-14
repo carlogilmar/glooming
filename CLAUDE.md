@@ -239,6 +239,8 @@ mockup/hub.html                the Hub: topics in columns, Recent, quick look (i
 mockup/diagrams.html           diagram glooms: the canvas, nodes as references, notes, lines; choosing the type
 mockup/ask.html                Gloom-lang: a query section in a gloom, answered from the whole project —
                                list, tree, the reach diagram as a graph, claims (IMPLEMENTATION_PLAN.md §12)
+mockup/ask-stage1.html         Gloom-lang stage one: ten cards — tests, untested, module-level answers, cycles,
+                               boundaries, callbacks, the largest, a flow's signals — and how each answer reads
 mockup/broadway.html           the Broadway Woop: how start_link wires it, and the lifecycle graph
 mockup/index.html              the original single-file contract — parser line numbers are pinned to it
 mockup/deps.html               the reach diagram's visual contract
@@ -1833,6 +1835,44 @@ path through the pinned function keeps flowing while you read the code it opened
 while `▷ Gloom` runs. Walking into each answer was built in the mockup — a deep
 one in execution order — and cut: a query is clicked, not read, and walking it
 turned interactive data into a slideshow.
+
+**Stage one** (`mockup/ask-stage1.html`, its ten cards) widened what a single
+step can answer, before any composing:
+
+| Step | Answers | Its shape |
+|---|---|---|
+| `unit_tests(depth:)` | the tests that call it — through a `setup` or a local helper too; `via X` past hop 1 | **tests**, by file › describe |
+| `untested()` | public functions no test calls | functions, *n of total* |
+| `only_called_inside()` | public functions only their own module calls — could be private | functions, *called by …* |
+| `largest(n)` | the longest functions, every clause counted | a ranked table |
+| `cycles()` | modules that call each other in a loop, and the call closing it | **cycles**, a ring |
+| `outside(Part)` | `within()`'s other half — what crosses a boundary | the same |
+| `signals(depth:)` | a flow's steps and what each records in production — metric, log, trace — and where it is **blind** | **steps**, one line each |
+| `used_by()` | now also each implementer's callbacks, ✓ or ✗ missing, when the behaviour is the project's | one line each |
+
+- **One rule for every step about functions:** it takes a function, a module
+  (its functions), a namespace (every function under it — `MyApp` need not be
+  a module; the project's own namespace wins over an outside `MyAppWeb`), or a
+  set an earlier step found. `|> functions()` is never needed just to get there.
+- **A module in, a module-level answer out:** `MyApp.Billing |> called_by()` is
+  read by the modules on the other end, with counts, each opening into its
+  calls, and drawn one node per module (`answer.level`). A module's calls to
+  itself are not what it depends on and are left out. `within` / `outside` /
+  `modules()` read a call by its **far end** — the caller for `called_by()`, the
+  called for `reaches()`.
+- **Tests are read apart** (`ProjectModel.tests`, `elixir::test_facts`): each
+  `test` with every call its body, its setups and its file's helpers make.
+  *Calls, not coverage* — said in the answer's `?`.
+- **Signals**: `:telemetry.execute` / `span` (a metric), `Logger.*` (a log), a
+  `…Tracer.with_span` (a trace); their first argument is kept on the call
+  (`Call.arg`) because the event's name and the log's message are the answer. A
+  step that records nothing is **blind** when it calls outside the app — a
+  library, an API, or a function a library generates in the app
+  (`MyApp.Repo.all/1`) — and **quiet** when it only hands work on. Metric
+  definitions (`Telemetry.Metrics`) are not read yet, so "sent but nobody reads
+  it" is not said.
+- The fixture grew to answer them: tests in `shop/test/`, and overlays
+  `shop_cycle/`, `shop_behaviour/`, `shop_signals/` (`shop_with(&[…])`).
 
 **`?`** lists every step — what it works on, what it gives, one example — lit
 where it fits the caret; a click outside or esc closes it, like any popover. It

@@ -14,10 +14,25 @@
   // survives the note changing around it.
   import { onMount, tick, untrack } from "svelte";
   import * as ipc from "$lib/ipc";
-  import type { Answer, QItem, QOption, QToken, StepDoc } from "$lib/ipc";
+  import type { Answer, QItem, QOption, QToken, QStep, QTest, QCycle, QModule, StepDoc } from "$lib/ipc";
   import { model } from "$lib/stores/model.svelte";
   import { focus, type Span } from "$lib/stores/focus.svelte";
-  import { chainSvg, deep, fnId, keyOf, listRows, pinOf, reachSvg, through, treeRows, type Row } from "$lib/queryGraph";
+  import {
+    chainSvg,
+    cycleSvg,
+    deep,
+    fnId,
+    keyOf,
+    listRows,
+    moduleGroups,
+    moduleSvg,
+    pinOf,
+    reachSvg,
+    stepsSvg,
+    through,
+    treeRows,
+    type Row,
+  } from "$lib/queryGraph";
   import GloomLangGuide from "$lib/components/GloomLangGuide.svelte";
   import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 
@@ -298,8 +313,20 @@
   let steps = $state.raw<StepDoc[]>([]);
   const items = $derived(answer?.items ?? []);
   const labels = $derived(answer?.labels ?? {});
-  const many = $derived(answer?.kind === "sites" || answer?.kind === "modules" || answer?.kind === "functions");
-  const graphable = $derived(!!answer?.origin && many && items.length > 0 && items[0].kind !== "fn");
+  const many = $derived(
+    !!answer?.kind && ["sites", "modules", "functions", "tests", "cycles", "steps"].includes(answer.kind),
+  );
+  /** A module went into called_by() / reaches(): read by the modules on the other end. */
+  const byModule = $derived(answer?.level === "module" && answer.kind === "sites");
+  const groups = $derived(byModule ? moduleGroups(items, labels) : []);
+  const outward = $derived(items[0]?.kind === "site" && items[0].out);
+  const graphable = $derived(
+    items.length > 0 &&
+      (answer?.kind === "steps" ||
+        answer?.kind === "cycles" ||
+        (byModule && !!answer?.origin) ||
+        (!!answer?.origin && (answer.kind === "sites" || answer.kind === "modules") && items[0].kind !== "fn")),
+  );
   const rows = $derived<Row[]>(answer?.kind === "verdict" || !deep(items) ? listRows(items, labels) : treeRows(items, labels));
   /**
    * A module's functions, as the Woop's surface draws them: two columns, public
@@ -310,7 +337,7 @@
    */
   type SurfaceRow = { r: Row; name: string; arity: string; line: number };
   const surface = $derived.by(() => {
-    if (answer?.kind !== "functions" || !answer.origin || answer.origin.fun) return null;
+    if (answer?.kind !== "functions" || answer.shape || !answer.origin || answer.origin.fun) return null;
     const cols: { public: SurfaceRow[]; private: SurfaceRow[] } = { public: [], private: [] };
     for (const r of rows) {
       const it = r.at != null ? items[r.at] : null;
@@ -320,17 +347,68 @@
     return cols;
   });
 
-  const svg = $derived(
-    shape === "graph" && graphable && answer?.origin
-      ? deep(items)
-        ? chainSvg(items, labels, fresh)
-        : reachSvg(items, answer.origin, labels, fresh)
-      : "",
-  );
+  const svg = $derived.by(() => {
+    if (shape !== "graph" || !graphable || !answer) return "";
+    if (answer.kind === "steps") return stepsSvg(items, labels);
+    if (answer.kind === "cycles") return items.filter((i): i is QCycle => i.kind === "cycle").map((c) => cycleSvg(c, labels)).join("");
+    if (!answer.origin) return "";
+    if (byModule) return moduleSvg(groups, answer.origin, labels, outward);
+    return deep(items) ? chainSvg(items, labels, fresh) : reachSvg(items, answer.origin, labels, fresh);
+  });
+
+  // The new answers' own rows.
+  const tests = $derived(items.filter((i): i is QTest => i.kind === "test"));
+  /** Tests by file, then describe — the shape a suite is written in. */
+  const testFiles = $derived.by(() => {
+    const files = new Map<string, { rel: string; describes: Map<string, { t: QTest; at: number }[]> }>();
+    items.forEach((it, at) => {
+      if (it.kind !== "test") return;
+      let f = files.get(it.rel);
+      if (!f) files.set(it.rel, (f = { rel: it.rel, describes: new Map() }));
+      const d = it.describe ?? "";
+      if (!f.describes.has(d)) f.describes.set(d, []);
+      f.describes.get(d)!.push({ t: it, at });
+    });
+    return [...files.values()];
+  });
+  const stepsOf = $derived(items.filter((i): i is QStep => i.kind === "step"));
+  const withCallbacks = $derived(answer?.kind === "modules" && items.some((i) => i.kind === "module" && !!i.callbacks));
+  let openGroups = $state<Set<string>>(new Set());
+  const toggleGroup = (m: string) => {
+    const next = new Set(openGroups);
+    if (next.has(m)) next.delete(m);
+    else next.add(m);
+    openGroups = next;
+  };
+  const short = (m: string) => labels[m] ?? m;
+  const fileOf = (rel: string) => rel.slice(rel.lastIndexOf("/") + 1);
+  const sigWord = (k: string, level: string | null) => (k === "log" ? `log · ${level ?? "log"}` : k);
+  const stepWhy = (st: QStep) =>
+    st.verdict === "visible"
+      ? `Records ${st.signals.map((x) => sigWord(x.kind, x.level)).join(", ")}`
+      : st.verdict === "blind"
+        ? `Records nothing, and calls outside the app (${st.outside.join(", ")}) — if that is slow or fails, nothing says so`
+        : "Records nothing, but only passes work on inside the app";
 
   const count = $derived.by(() => {
     if (!answer || answer.status !== "ok") return "";
     if (answer.kind === "verdict") return answer.holds ? "✓ holds" : "✗ broken";
+    const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
+    if (answer.kind === "tests") {
+      const direct = tests.filter((t) => t.hop === 1).length;
+      return `${plural(tests.length, "test")}${answer.depth > 1 && tests.length ? ` · ${direct} call it directly` : ""}`;
+    }
+    if (answer.kind === "cycles") return items.length ? plural(items.length, "cycle") : "no cycles";
+    if (answer.kind === "steps") {
+      const by = (v: string) => stepsOf.filter((x) => x.verdict === v).length;
+      return `${plural(stepsOf.length, "step")} · ${by("visible")} visible · ${by("quiet")} quiet · ${plural(by("blind"), "blind spot")}`;
+    }
+    if (byModule) return `${plural(groups.length, "module")} · ${plural(groups.reduce((n, g) => n + g.sites.length, 0), "call")}`;
+    if (answer.shape === "untested" && answer.total != null) return `${items.length} of ${answer.total} public functions`;
+    if (withCallbacks) {
+      const incomplete = items.filter((i) => i.kind === "module" && i.callbacks?.some((c) => c.line == null)).length;
+      return `${plural(items.length, "module")}${incomplete ? ` · ${incomplete} incomplete` : ""}`;
+    }
     if (answer.kind === "fnref" || answer.kind === "modref") return answer.kind === "fnref" ? "a function" : "a module";
     const n = items.length;
     const w = { sites: ["site", "sites"], modules: ["module", "modules"], functions: ["function", "functions"] }[answer.kind as "sites"] ?? ["", ""];
@@ -357,9 +435,31 @@
       onopen(it.path, [{ start: it.line, end: it.line }], `${it.module}@${it.line}`, related);
     } else if (it.kind === "module") {
       onopen(it.path, it.how ? [{ start: it.line, end: it.line }] : [], it.module);
+    } else if (it.kind === "test") {
+      onopen(it.path, [{ start: it.line, end: it.end }], `${it.module} ${it.name}`);
+    } else if (it.kind === "cycle") {
+      if (it.calls[0]) open(it.calls[0]);
     } else {
       onopen(it.path, [{ start: it.line, end: it.end }], fnId(it.module, it.name, it.arity));
     }
+  }
+
+  /** Open an item, and copy a name — the next query starts from it. */
+  function openCopy(it: QItem, key: string, name: string) {
+    open(it);
+    void writeText(name)
+      .then(() => {
+        copied = key;
+        clearTimeout(copiedTimer);
+        copiedTimer = setTimeout(() => (copied = null), 1400);
+      })
+      .catch(() => {});
+  }
+
+  /** A callback chip: the function, or — missing — the behaviour's `@callback`. */
+  function openCallback(m: QModule, c: { name: string; arity: number; line: number | null; declared: number }) {
+    if (c.line != null) onopen(m.path, [{ start: c.line, end: c.line }], fnId(m.module, c.name, c.arity));
+    else if (answer?.origin?.path) onopen(answer.origin.path, [{ start: c.declared, end: c.declared }], `@callback ${c.name}/${c.arity}`);
   }
 
   /** A function named by identity, wherever the answer knows it from. */
@@ -424,7 +524,16 @@
     pin = pin === id ? null : id;
     if (!pin) return;
     if (n.dataset.k != null) open(items[Number(n.dataset.k)]);
-    else if (n.dataset.mod && n.dataset.f) openId(`${n.dataset.mod}.${n.dataset.f}`);
+    else if (n.dataset.mod && n.dataset.f) {
+      // A step or a chain node: the answer knows where it is.
+      const st = stepsOf.find((x) => fnId(x.module, x.name, x.arity) === `${n.dataset.mod}.${n.dataset.f}`);
+      if (st) open(st);
+      else openId(`${n.dataset.mod}.${n.dataset.f}`);
+    } else if (n.dataset.mod && groups.length) {
+      const g = groups.find((x) => x.module === n.dataset.mod);
+      if (g?.sites[0]) open(g.sites[0].site);
+      else if (answer?.origin?.path) onopen(answer.origin.path, [], n.dataset.mod);
+    }
     // A module node (`used_by()`'s target): its file, when the project has it.
     else if (n.dataset.mod && answer?.origin?.module === n.dataset.mod && answer.origin.path)
       onopen(answer.origin.path, [], n.dataset.mod);
@@ -522,6 +631,28 @@
 
   {#if helpOpen && !collapsed}
     <div class="help" bind:this={helpEl}>
+      {#if answer?.kind === "steps"}
+        <h4>How to read the answer</h4>
+        <div class="legend3">
+          <span><span class="st visible">✓</span> it records something you can see in production — a metric, a log or a trace</span>
+          <span><span class="st quiet">–</span> quiet: it records nothing, but only passes work on inside the app</span>
+          <span><span class="st blind">⚠</span> blind spot: it records nothing <i>and</i> calls outside the app — a library, an API, the database</span>
+          <span><b>metric</b> a number on a dashboard · <b>log</b> a line in your logs · <b>trace</b> a bar in a trace view</span>
+        </div>
+      {:else if withCallbacks}
+        <h4>How to read the answer</h4>
+        <div class="legend3">
+          <span><span class="st visible">✓</span> complete: it defines every callback the behaviour asks for</span>
+          <span><span class="st blind">⚠</span> n missing: it declares the behaviour but leaves callbacks out — calling one would crash</span>
+          <span>Click a callback to open it; a missing one opens the behaviour's <code>@callback</code>.</span>
+        </div>
+      {:else if answer?.kind === "tests"}
+        <h4>How to read the answer</h4>
+        <div class="legend3">
+          <span>Tests whose body calls it — or a <code>setup</code> or helper in their file does. <b>calls it</b>: directly; <b>via X</b>: through X, with <code>depth:</code>.</span>
+          <span>Calls, not coverage: a test can call it and never reach a branch of it.</span>
+        </div>
+      {/if}
       <p class="intro">
         Start from a <b>module</b> or a <b>function</b> — its full name, or the shortest unique part, as in prose —
         or find one with <code>functions(named: "…")</code> / <code>modules(named: "…")</code>. Then steps, joined by
@@ -585,7 +716,133 @@
             </div>
           {/each}
         {:else if answer && !items.length}
-          <div class="wait">Nothing.</div>
+          <div class="wait">
+            {answer.kind === "cycles"
+              ? "No cycles — no module here calls back into one that calls it."
+              : answer.kind === "tests"
+                ? "No test calls it."
+                : answer.shape === "untested"
+                  ? "Every public function here is called by a test."
+                  : "Nothing."}
+          </div>
+        {:else if svg}
+          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+          <div
+            class="graph"
+            bind:this={graphEl}
+            onclick={graphClick}
+            onmouseover={(e) => (hover = nodeOf(e.target)?.dataset.node ?? null)}
+            onmouseleave={() => (hover = null)}
+            onfocus={() => {}}
+          >{@html svg}</div>
+        {:else if byModule}
+          <!-- A module in: the modules on the other end, each opening into its calls. -->
+          {#each groups as g (g.module)}
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+            <div class="row" onclick={() => toggleGroup(g.module)}>
+              <span class="chev">{openGroups.has(g.module) ? "▾" : "▸"}</span>
+              <span class="nm" title={g.module}>{g.label}</span>
+              <span class="wh">{g.rel ?? (g.ink === "app" ? "" : g.ink === "lib" ? "library" : "stdlib")}</span>
+              <span class="cnt">{g.sites.length} call{g.sites.length === 1 ? "" : "s"}</span>
+            </div>
+            {#if openGroups.has(g.module)}
+              {#each g.sites as { site, at } (at)}
+                <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+                <div class="row sub" onclick={() => open(site)}>
+                  <span class="nm">{site.caller ? `${short(site.module)}.${site.caller.name}/${site.caller.arity}` : short(site.module)} → {short(site.target.module)}.{site.target.fun}/{site.target.arity}</span>
+                  <span class="wh" title="{site.rel}:{site.line}">{fileOf(site.rel)}:{site.line}</span>
+                </div>
+              {/each}
+            {/if}
+          {/each}
+        {:else if answer?.kind === "tests"}
+          {#each testFiles as f (f.rel)}
+            <div class="grp" title={f.rel}>{fileOf(f.rel)}</div>
+            {#each [...f.describes] as [d, list] (d)}
+              {#if d}<div class="row desc"><span class="kw">describe</span><span class="tw">"{d}"</span></div>{/if}
+              {#each list as { t, at } (at)}
+                {@const key = `${t.rel}:${t.line}`}
+                <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+                <div class="row" class:indent={!!d} class:new={fresh.has(key)} onclick={() => openCopy(t, key, t.name)}>
+                  <span class="tw" title="{t.module} — {t.name}">"{t.name}"</span>
+                  <span class="wh" title="{t.rel}:{t.line}">{fileOf(t.rel)}:{t.line}</span>
+                  {#if copied === key}<span class="tag done">copied</span>{:else if t.via}<span class="tag" title={t.via}>via {short(t.via.slice(0, t.via.lastIndexOf(".", t.via.indexOf("/"))))}{t.via.slice(t.via.lastIndexOf(".", t.via.indexOf("/")))}</span>{:else}<span class="tag ok">calls it</span>{/if}
+                </div>
+              {/each}
+            {/each}
+          {/each}
+        {:else if answer?.kind === "cycles"}
+          {#each items as it, i (i)}
+            {#if it.kind === "cycle"}
+              <div class="row cyc"><span class="nm">{[...it.modules, it.modules[0]].map(short).join(" → ")}</span></div>
+              {#each it.calls as c, j (j)}
+                <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+                <div class="row sub" onclick={() => open(c)}>
+                  <span class="nm">{c.caller ? `${short(c.module)}.${c.caller.name}/${c.caller.arity}` : short(c.module)} → {short(c.target.module)}.{c.target.fun}/{c.target.arity}</span>
+                  <span class="wh" title="{c.rel}:{c.line}">{fileOf(c.rel)}:{c.line}</span>
+                  {#if j === it.calls.length - 1}<span class="tag warn">closes it</span>{/if}
+                </div>
+              {/each}
+            {/if}
+          {/each}
+        {:else if answer?.kind === "steps"}
+          <!-- A flow's footprint: one line a step, its verdict first. -->
+          {#each stepsOf as st, i (fnId(st.module, st.name, st.arity))}
+            {@const sig = st.signals[0]}
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+            <div class="sline {st.verdict}" title={stepWhy(st)} onclick={() => open(st)}>
+              <span class="st {st.verdict}">{st.verdict === "visible" ? "✓" : st.verdict === "blind" ? "⚠" : "–"}</span>
+              <span class="sn">{i + 1}</span>
+              <span class="sf">{short(st.module)}.{st.name}/{st.arity}</span>
+              {#if st.verdict === "visible"}
+                <span class="cb s-{sig.kind}{sig.level === 'error' ? ' s-err' : ''}">{sigWord(sig.kind, sig.level)}{st.signals.length > 1 ? ` +${st.signals.length - 1}` : ""}</span>
+                <span class="sv">{sig.text}</span>
+              {:else if st.verdict === "blind"}
+                <span class="cb s-blind">blind</span><span class="sv">calls {st.outside.map((o) => o.split(".").slice(-2).join(".")).join(", ")}</span>
+              {:else}
+                <span class="cb s-quiet">quiet</span><span class="sv"></span>
+              {/if}
+              <span class="sl">{fileOf(st.rel)}:{st.line}</span>
+            </div>
+          {/each}
+        {:else if withCallbacks}
+          <!-- Implementers, one line each: complete, or what is missing. -->
+          {#each items as it, i (i)}
+            {#if it.kind === "module"}
+              {@const missing = it.callbacks?.filter((c) => c.line == null).length ?? 0}
+              <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+              <div class="sline imp {missing ? 'blind' : ''}" title="{it.module} — {it.how} at {it.rel}:{it.line}" onclick={() => openCopy(it, it.module, it.module)}>
+                <span class="st {missing ? 'blind' : 'visible'}">{missing ? "⚠" : "✓"}</span>
+                <span class="sf">{short(it.module)}</span>
+                <span class="cb {missing ? 's-blind' : 's-ok'}">{missing ? `${missing} missing` : "complete"}</span>
+                <span class="sv">
+                  {#each it.callbacks ?? [] as c (c.name + c.arity)}
+                    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+                    <span class="cbk" class:no={c.line == null} onclick={(e) => (e.stopPropagation(), openCallback(it, c))}>{c.line == null ? "✗" : "✓"} {c.name}/{c.arity}</span>
+                  {/each}
+                </span>
+                <span class="sl">{copied === it.module ? "copied" : `${fileOf(it.rel)}:${it.line}`}</span>
+              </div>
+            {/if}
+          {/each}
+        {:else if answer?.shape === "ranked"}
+          <table class="rank">
+            <thead><tr><th>#</th><th>function</th><th class="r">lines</th><th class="r">clauses</th><th>where</th></tr></thead>
+            <tbody>
+              {#each items as it, i (i)}
+                {#if it.kind === "fn"}
+                  {@const key = fnId(it.module, it.name, it.arity)}
+                  <tr class:new={fresh.has(key)} title="{key} — click to open and copy" onclick={() => openCopy(it, key, key)}>
+                    <td class="i">{i + 1}</td>
+                    <td class="f">{#if !answer.origin || answer.origin.module !== it.module}<span class="mod">{short(it.module)}.</span>{/if}{it.name}/{it.arity}</td>
+                    <td class="r n">{it.size}</td>
+                    <td class="r c">{it.clauses > 1 ? it.clauses : ""}</td>
+                    <td class="w">{copied === key ? "copied" : `${fileOf(it.rel)}:${it.line}`}</td>
+                  </tr>
+                {/if}
+              {/each}
+            </tbody>
+          </table>
         {:else if surface}
           <div class="surface">
             {#each [["public", surface.public], ["private", surface.private]] as const as [k, list] (k)}
@@ -608,17 +865,10 @@
               </div>
             {/each}
           </div>
-        {:else if svg}
-          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-          <div
-            class="graph"
-            bind:this={graphEl}
-            onclick={graphClick}
-            onmouseover={(e) => (hover = nodeOf(e.target)?.dataset.node ?? null)}
-            onmouseleave={() => (hover = null)}
-            onfocus={() => {}}
-          >{@html svg}</div>
         {:else}
+          {#if answer?.shape === "untested" && answer.total != null}
+            <div class="summary"><b>{items.length} of {answer.total}</b> public functions are not called by any test.</div>
+          {/if}
           {#each rows as r (r.key)}
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
             <div class="row" class:tree={!!r.branch || !!r.root} class:root={!!r.root} class:new={fresh.has(r.key)} onclick={() => openRow(r)}>
@@ -1223,6 +1473,269 @@
     white-space: pre;
     color: var(--fg-faint);
   }
+  /* ---- stage one's answers (mockup/ask-stage1.html) ---- */
+  .row .chev {
+    width: 10px;
+    flex: none;
+    font-size: 9px;
+    color: var(--fg-faint);
+  }
+  .row .cnt {
+    font: 11px var(--mono);
+    color: var(--fg-dim);
+    font-variant-numeric: tabular-nums;
+  }
+  .row.sub {
+    padding-left: 30px;
+    font-size: 11.5px;
+  }
+  .row.sub .nm {
+    color: var(--fg-dim);
+  }
+  .row.desc .kw {
+    font: 11px var(--mono);
+    color: var(--fg-faint);
+  }
+  .row.indent {
+    padding-left: 26px;
+  }
+  .tw {
+    font-family: var(--serif);
+    font-size: 13px;
+  }
+  .row .tag.ok {
+    color: var(--pub);
+  }
+  .row .tag.warn {
+    color: var(--priv);
+  }
+  .row.cyc .nm {
+    color: var(--priv);
+    font-weight: 600;
+  }
+  .summary {
+    padding: 8px 12px 4px;
+    font-size: 12.5px;
+    color: var(--fg-dim);
+  }
+  .summary b {
+    color: var(--fg);
+  }
+  .sline {
+    display: grid;
+    grid-template-columns: 20px 16px minmax(0, auto) auto minmax(0, 1fr) auto;
+    gap: 8px;
+    align-items: center;
+    padding: 5px 12px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .sline.imp {
+    grid-template-columns: 20px minmax(0, auto) auto minmax(0, 1fr) auto;
+  }
+  .sline + .sline {
+    border-top: 1px solid var(--line-soft);
+  }
+  .sline:hover {
+    background: var(--sel);
+  }
+  .sline.blind {
+    background: color-mix(in srgb, var(--priv) 6%, transparent);
+  }
+  .st {
+    display: inline-block;
+    width: 20px;
+    padding: 1px 0;
+    border-radius: 5px;
+    text-align: center;
+    font: 600 11px var(--sans);
+  }
+  .st.visible {
+    color: var(--pub);
+    background: color-mix(in srgb, var(--pub) 13%, transparent);
+  }
+  .st.quiet {
+    color: var(--fg-dim);
+    background: var(--bg-inset);
+  }
+  .st.blind {
+    color: #fff;
+    background: var(--priv);
+  }
+  .sn {
+    font: 600 11px var(--mono);
+    color: var(--fg-faint);
+  }
+  .sf {
+    font: 12.5px var(--mono);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .sline.quiet .sf {
+    color: var(--fg-faint);
+  }
+  .sline.blind .sf {
+    color: var(--priv);
+  }
+  .cb {
+    padding: 1px 7px;
+    border-radius: 999px;
+    white-space: nowrap;
+    font: 600 10px var(--sans);
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  .cb.s-trace {
+    color: var(--gloom-deep);
+    background: color-mix(in srgb, var(--gloom-deep) 12%, transparent);
+  }
+  .cb.s-log {
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+  .cb.s-log.s-err {
+    color: var(--priv);
+    background: color-mix(in srgb, var(--priv) 12%, transparent);
+  }
+  .cb.s-metric {
+    color: var(--read);
+    background: color-mix(in srgb, var(--read) 13%, transparent);
+  }
+  .cb.s-quiet {
+    color: var(--fg-faint);
+    background: var(--bg-inset);
+  }
+  .cb.s-blind {
+    color: #fff;
+    background: var(--priv);
+  }
+  .cb.s-ok {
+    color: var(--pub);
+    background: color-mix(in srgb, var(--pub) 12%, transparent);
+  }
+  .sv {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font: 11.5px var(--mono);
+    color: var(--fg-dim);
+  }
+  .sl {
+    white-space: nowrap;
+    font: 10.5px var(--mono);
+    color: var(--fg-faint);
+  }
+  .cbk {
+    margin-right: 10px;
+    color: var(--pub);
+    cursor: pointer;
+  }
+  .cbk.no {
+    color: var(--priv);
+    font-weight: 600;
+  }
+  .cbk:hover {
+    text-decoration: underline;
+  }
+  table.rank {
+    width: calc(100% - 24px);
+    margin: 6px 12px;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  .rank th {
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--line);
+    text-align: left;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--fg-faint);
+  }
+  .rank td {
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .rank tr {
+    cursor: pointer;
+  }
+  .rank tbody tr:hover td {
+    background: var(--sel);
+  }
+  .rank .r {
+    text-align: right;
+  }
+  .rank .i {
+    width: 1%;
+    font: 11px var(--mono);
+    color: var(--fg-faint);
+  }
+  .rank .f {
+    font: 12px var(--mono);
+  }
+  .rank .f .mod {
+    color: var(--fg-faint);
+  }
+  .rank .n {
+    font: 600 12px var(--mono);
+    font-variant-numeric: tabular-nums;
+  }
+  .rank .c,
+  .rank .w {
+    font: 11px var(--mono);
+    color: var(--fg-faint);
+  }
+  .rank tr.new td {
+    animation: newrow 1.6s var(--ease-out);
+  }
+  .help .legend3 {
+    display: grid;
+    gap: 5px;
+    padding: 2px 14px 8px;
+    color: var(--fg-dim);
+    line-height: 1.5;
+  }
+  .help .legend3 code {
+    font: 11px var(--mono);
+  }
+  /* graphs of the new answers */
+  .graph :global(.fn-mark) {
+    font: 600 10px var(--sans);
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    fill: var(--pub);
+  }
+  .graph :global(.fn-mark.quiet) {
+    fill: var(--fg-faint);
+  }
+  .graph :global(.fn-mark.blind) {
+    fill: var(--priv);
+  }
+  .graph :global(.fn.quiet .fn-name) {
+    fill: var(--fg-faint);
+  }
+  .graph :global(.fn.blind .fn-hit) {
+    opacity: 1;
+    fill: color-mix(in srgb, var(--priv) 10%, transparent);
+  }
+  .graph :global(.fn.blind .fn-name) {
+    fill: var(--priv);
+  }
+  .graph :global(.edge.cyc) {
+    stroke: var(--priv);
+    opacity: 0.9;
+  }
+  .graph :global(.head-cyc) {
+    fill: var(--priv);
+  }
+  .graph :global(.edge-label) {
+    font: 10px var(--mono);
+    fill: var(--fg-faint);
+  }
+
   /* A result the last code change brought in: one wash, then nothing. */
   .row.new {
     animation: newrow 1.6s var(--ease-out);
@@ -1430,7 +1943,8 @@
     .graph :global(.head.std) {
       fill: var(--fg-faint);
     }
-    .surface tr.new td {
+    .surface tr.new td,
+    .rank tr.new td {
       animation: none;
     }
     .row.new {

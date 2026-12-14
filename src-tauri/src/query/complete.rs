@@ -85,7 +85,7 @@ pub fn tokens(m: &ProjectModel, text: &str) -> Vec<Token> {
             let word = &text[byte(s)..byte(i)];
             let before = &text[..byte(s)];
             let in_within = before.trim_end().ends_with("within(");
-            let bad = if in_within { resolve_scope(m, word).is_err() } else { resolve_ref(m, word).is_err() };
+            let bad = if in_within { resolve_scope(m, word).is_err() } else { resolve_ref(m, word).is_err() && super::namespace(m, word).is_none() };
             out.push(Token { start: utf16_at(text, byte(s)), end: utf16_at(text, byte(i)), kind: "ref", bad });
         } else if (c.is_ascii_lowercase() || c == '_') && (i == 0 || !is_word(chars[i - 1].1)) {
             let s = i;
