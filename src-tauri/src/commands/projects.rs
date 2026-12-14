@@ -24,7 +24,7 @@ const SKIP: [&str; 11] = [
 
 /// The files the module index scans: the ones with Elixir in them. Every other
 /// file is listed and readable as text; only these can define a module.
-fn is_elixir(path: &Path) -> bool {
+pub(crate) fn is_elixir(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()),
         Some("ex") | Some("exs")
@@ -66,7 +66,7 @@ pub async fn forget_project(state: State<'_, AppState>, id: i64) -> AppResult<()
 ///
 /// Dotfiles are shown — `.formatter.exs` and `.gitignore` are part of a project —
 /// while `.gitignore` itself, and `SKIP`, keep out what is not.
-fn walk(root: &Path) -> Vec<ProjectFile> {
+pub(crate) fn walk(root: &Path) -> Vec<ProjectFile> {
     let mut out = Vec::new();
     let walk = WalkBuilder::new(root)
         // Honour .gitignore, which is what keeps build output out without a

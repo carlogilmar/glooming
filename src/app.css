@@ -80,6 +80,10 @@
   --syn-kw:    #7c3aed;
   --syn-fn:    #2563eb;
   --syn-at:    #0e7490;
+  /* Gloom-lang's hue — asking the code a question. Not the accent (selected),
+     not --read gold (a mode), not teal (the gloom): the attribute colour,
+     which in prose means nothing yet. Follows --syn-at per surface. */
+  --ask:       #0e7490;
   --syn-str:   #15803d;
   --syn-com:   #9aa3b0;
   --syn-atom:  #b45309;
@@ -202,6 +206,7 @@
   --syn-kw:    #bb9af7;
   --syn-fn:    #7aa2f7;
   --syn-at:    #7dcfff;
+  --ask:       #7dcfff;
   --syn-str:   #9ece6a;
   --syn-com:   #4f5666;
   --syn-atom:  #e0af68;
@@ -258,6 +263,7 @@
   --syn-kw:    #b3a5f0;
   --syn-fn:    #5fd6c4;
   --syn-at:    #7fcfd8;
+  --ask:       #7fcfd8;
   --syn-str:   #8fdc9b;
   --syn-com:   #89a6a1;
   --syn-atom:  #e3bd83;

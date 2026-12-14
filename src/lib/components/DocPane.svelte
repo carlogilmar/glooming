@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { tick, untrack } from "svelte";
+  import { mount, tick, unmount, untrack } from "svelte";
+  import QueryCell from "$lib/components/QueryCell.svelte";
+  import type { Span } from "$lib/stores/focus.svelte";
   import { createMarkdownIt } from "$lib/markdownit";
   import { locate } from "$lib/select";
   import RefMenu from "$lib/components/RefMenu.svelte";
@@ -1280,6 +1282,142 @@
     if (!canvas) onrefs?.(reached);
   });
 
+  // ---- Gloom-lang ---------------------------------------------------------
+  // A ```query fence renders as a `.gq` mount point (markdownit.ts) and a live
+  // QueryCell is mounted into each after every render. **Moved, never
+  // remounted**: a sole `{@html}` owns its parent's children, so every render
+  // wipes the hosts out of the DOM — they are put back into the new mount points,
+  // matched by the query they hold, so a pin or a half-typed query survives the
+  // note re-rendering around it (which a reference into another file does).
+
+  type Cell = { comp: ReturnType<typeof mount>; committed: string; index: number };
+  // Bookkeeping only this code reads — plain, never $state.
+  const cells = new Map<HTMLElement, Cell>();
+  /** A `+ Query` just inserted at this source line: mount it focused. */
+  let pendingFocus: number | null = null;
+
+  function placeQueries() {
+    if (!container) return;
+    const slots = [...container.querySelectorAll<HTMLElement>(".gq")];
+    const used = new Set<HTMLElement>();
+    const free = (h: HTMLElement) => !used.has(h);
+    slots.forEach((slot, i) => {
+      const q = slot.dataset.q ?? "";
+      const hosts = [...cells.keys()].filter(free);
+      let host =
+        hosts.find((h) => cells.get(h)!.committed === q && cells.get(h)!.index === i) ??
+        hosts.find((h) => cells.get(h)!.committed === q);
+      if (!host) {
+        const h = document.createElement("div");
+        h.className = "gqhost";
+        slot.appendChild(h);
+        const auto = pendingFocus !== null && Number(slot.dataset.from) === pendingFocus;
+        if (auto) pendingFocus = null;
+        const comp = mount(QueryCell, {
+          target: h,
+          props: {
+            query: q,
+            form: slot.dataset.form === "graph" ? "graph" : "list",
+            autofocus: auto,
+            onchange: (nq: string, form: "list" | "graph") => rewriteQuery(h, nq, form),
+            onremove: () => removeQuery(h),
+            onopen: openQueryAt,
+          },
+        });
+        cells.set(h, { comp, committed: q, index: i });
+        host = h;
+      }
+      cells.get(host)!.index = i;
+      used.add(host);
+      if (host.parentElement !== slot) slot.appendChild(host);
+    });
+    for (const [h, cell] of cells) {
+      if (used.has(h)) continue;
+      void unmount(cell.comp);
+      cells.delete(h);
+    }
+  }
+
+  // After every render. Reads `html`; writes the DOM and plain bookkeeping only.
+  $effect(() => {
+    html;
+    editing;
+    untrack(placeQueries);
+  });
+  $effect(() => () => {
+    for (const cell of cells.values()) void unmount(cell.comp);
+    cells.clear();
+  });
+
+  /** The fence a host sits in, as source lines `[from, to)`. */
+  function fenceOf(host: HTMLElement): [number, number] | null {
+    const slot = host.closest<HTMLElement>(".gq");
+    if (!slot) return null;
+    return [Number(slot.dataset.from), Number(slot.dataset.to)];
+  }
+
+  /** A query was run, or its form changed: rewrite exactly its fence. */
+  function rewriteQuery(host: HTMLElement, q: string, form: "list" | "graph") {
+    const at = fenceOf(host);
+    const cell = cells.get(host);
+    if (!at || !cell) return;
+    cell.committed = q;
+    const lines = markdown.split("\n");
+    const fence = ["```query" + (form === "graph" ? " graph" : ""), ...q.split("\n"), "```"];
+    lines.splice(at[0], at[1] - at[0], ...fence);
+    markdown = lines.join("\n");
+  }
+
+  function removeQuery(host: HTMLElement) {
+    const at = fenceOf(host);
+    if (!at) return;
+    const lines = markdown.split("\n");
+    // Take one blank line with it, or the paragraphs around it drift apart.
+    const end = lines[at[1]]?.trim() === "" ? at[1] + 1 : at[1];
+    lines.splice(at[0], end - at[0]);
+    markdown = lines.join("\n");
+  }
+
+  /** `+ Query`: an empty fence after source line `line`, mounted focused. */
+  function addQuery(line: number) {
+    const lines = markdown.split("\n");
+    while (lines.length && lines[lines.length - 1].trim() === "" && line >= lines.length) lines.pop();
+    const at = Math.min(line, lines.length);
+    const before = at > 0 && lines[at - 1].trim() !== "" ? [""] : [];
+    const after = at < lines.length && lines[at].trim() !== "" ? [""] : [];
+    lines.splice(at, 0, ...before, "```query", "```", ...after);
+    pendingFocus = at + before.length;
+    markdown = lines.join("\n");
+    plusAt = null;
+  }
+
+  /** A result, opened: the file, then its lines — as a reference does. */
+  async function openQueryAt(path: string, spans: Span[], sig: string, related: Span[] = []) {
+    await switchIfNeeded(path);
+    focus.path = path;
+    focus.select(sig, spans, related);
+  }
+
+  /**
+   * `+ Query` follows the pointer down the note: under the top-level block it is
+   * over, between it and the next. One floating button rather than a gap after
+   * every block, because the note's HTML is markdown-it's and owns its children.
+   */
+  let plusAt = $state<{ top: number; line: number } | null>(null);
+
+  function onNoteMove(e: MouseEvent) {
+    if (!container || !body || reading || editing) return;
+    let el = e.target as HTMLElement | null;
+    if (el?.closest(".addq")) return;
+    while (el && el.parentElement !== container) el = el.parentElement;
+    const to = el?.dataset.to ?? el?.closest<HTMLElement>(".gq")?.dataset.to;
+    if (!el || to === undefined) return;
+    // After the last block, the end's own `+ Query` is already there — one, not two.
+    if (el === container.lastElementChild) return void (plusAt = null);
+    const r = el.getBoundingClientRect(), b = body.getBoundingClientRect();
+    plusAt = { top: r.bottom - b.top + body.scrollTop - 2, line: Number(to) };
+  }
+
   // Mark the focused row, so both panes show the same selection — and repaint
   // the reach block, so a selection pins its connections. Depends on `html` too:
   // re-rendering the doc wipes these classes, and they have to be put back.
@@ -1396,7 +1534,15 @@
       </div>
     {/if}
 
-    <div class="noteregion" class:hidden={!showNote || !!canvas} bind:this={body} onscroll={onDocScroll}>
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="noteregion"
+      class:hidden={!showNote || !!canvas}
+      bind:this={body}
+      onscroll={onDocScroll}
+      onmousemove={onNoteMove}
+      onmouseleave={() => (plusAt = null)}
+    >
     {#if editing}
       <div class="editwrap">
         <textarea
@@ -1438,6 +1584,12 @@
       >
         {@html html}
       </div>
+      {#if gloom && !reading && !canvas}
+        {#if plusAt}
+          <button class="addq" style:top="{plusAt.top}px" onclick={() => plusAt && addQuery(plusAt.line)} title="Ask the code a question here">+ Query</button>
+        {/if}
+        <button class="addq end" onclick={() => addQuery(Infinity)} title="Ask the code a question">+ Query</button>
+      {/if}
       <div class="reading-tail" bind:this={tailEl}></div>
       {#if choosing}
         <div class="choose" style:left="{choosing.x}px" style:top="{choosing.y}px">
@@ -1684,6 +1836,33 @@
     overflow: auto;
     overscroll-behavior: contain;
     background: color-mix(in srgb, var(--read) 9%, var(--doc-bg));
+  }
+  /* `+ Query`: a pill on the line between two blocks, and one at the end. */
+  .addq {
+    position: absolute;
+    left: 50%;
+    z-index: 4;
+    transform: translate(-50%, -50%);
+    padding: 1px 10px;
+    border: 1px solid color-mix(in srgb, var(--ask) 45%, var(--doc-line));
+    border-radius: 999px;
+    background: var(--doc-bg);
+    color: var(--ask);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .addq.end {
+    position: static;
+    transform: none;
+    display: block;
+    width: fit-content;
+    margin: 14px auto 0;
+    opacity: 0.75;
+  }
+  .addq:hover {
+    opacity: 1;
+    background: color-mix(in srgb, var(--ask) 8%, var(--doc-bg));
   }
   .noteregion {
     flex: 1;

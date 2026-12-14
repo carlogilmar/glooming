@@ -15,12 +15,22 @@
 //! ```
 
 use super::kinds;
-use super::{Dep, DepKind, FileKind, FnInfo, ModuleInfo, Outline, Range, RemoteFn, Visibility};
+use super::{
+    Call, Dep, DepKind, FileKind, FnInfo, ModuleInfo, Outline, Range, RemoteFn, Use, UseHow,
+    Visibility,
+};
 use std::collections::HashMap;
 use crate::error::{AppError, AppResult};
 use tree_sitter::{Node, Parser};
 
 pub fn parse(source: &str) -> AppResult<Outline> {
+    parse_checked(source).map(|(outline, _)| outline)
+}
+
+/// `parse`, plus whether tree-sitter had to recover from errors — a file saved
+/// mid-edit still yields what can be read, and the project model counts it as
+/// partly read rather than quietly dropping what it could not see.
+pub fn parse_checked(source: &str) -> AppResult<(Outline, bool)> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_elixir::LANGUAGE.into())
@@ -31,16 +41,17 @@ pub fn parse(source: &str) -> AppResult<Outline> {
         .ok_or_else(|| AppError::Parse("tree-sitter returned no tree".into()))?;
 
     let root = tree.root_node();
+    let partial = root.has_error();
 
     // A config script has no modules at all, so it is decided before the walk.
     if kinds::looks_like_config(root, source) {
-        return Ok(Outline {
+        return Ok((Outline {
             lang: "elixir".into(),
             kind: FileKind::Config,
             modules: Vec::new(),
             config: Some(kinds::config_info(root, source)),
             tests: None,
-        });
+        }, partial));
     }
 
     let mut modules = Vec::new();
@@ -49,13 +60,13 @@ pub fn parse(source: &str) -> AppResult<Outline> {
     // A test suite is a module, but a `use …Case` one — and the blocks that
     // suit a module (surface, treemap, reach) say nothing useful about it.
     if let Some(tests) = test_suite(root, source) {
-        return Ok(Outline {
+        return Ok((Outline {
             lang: "elixir".into(),
             kind: FileKind::Test,
             modules,
             config: None,
             tests: Some(tests),
-        });
+        }, partial));
     }
 
     // A module with nothing in it is not a module worth describing.
@@ -65,13 +76,13 @@ pub fn parse(source: &str) -> AppResult<Outline> {
         FileKind::Plain
     };
 
-    Ok(Outline {
+    Ok((Outline {
         lang: "elixir".into(),
         kind,
         modules,
         config: None,
         tests: None,
-    })
+    }, partial))
 }
 
 /// The first `defmodule` whose body uses a case template.
@@ -125,7 +136,12 @@ fn module_from_call(node: Node, src: &str) -> Option<ModuleInfo> {
     let mut refs = Vec::new();
     collect_functions(body, src, &mut functions, &mut refs);
 
-    let deps = resolve_deps(&alias_table(body, src), &refs, &name);
+    let table = alias_table(body, src);
+    let deps = resolve_deps(&table, &refs, &name);
+    let mut cx = CallCx { src, table: &table, current: &name, locals: &functions, calls: Vec::new(), unfollowed: 0 };
+    collect_calls(body, &mut cx);
+    let (calls, unfollowed) = (cx.calls, cx.unfollowed);
+    let uses = collect_uses(body, src, &table);
 
     // A behaviour with a view of its own. Broadway is the first.
     let behaviour = super::broadway::uses_broadway(body, src)
@@ -139,7 +155,198 @@ fn module_from_call(node: Node, src: &str) -> Option<ModuleInfo> {
         functions,
         deps,
         behaviour,
+        calls,
+        uses,
+        unfollowed,
     })
+}
+
+// ----------------------------------------------------------------- calls ---
+// Every call, for Gloom-lang. `collect_refs` above is the reach diagram's: it
+// keeps aliased modules only, on purpose. Queries need all of it — full names,
+// local calls, captures — and to know what they could not follow.
+
+struct CallCx<'a> {
+    src: &'a str,
+    table: &'a HashMap<String, String>,
+    current: &'a str,
+    locals: &'a [FnInfo],
+    calls: Vec<Call>,
+    unfollowed: u32,
+}
+
+/// `Repo` → `MyApp.Repo`, `Billing.Invoice` → `MyApp.Billing.Invoice`, through
+/// the first segment; anything not aliased is already a full name.
+fn resolve_alias(table: &HashMap<String, String>, written: &str) -> String {
+    let (first, rest) = written.split_once('.').map_or((written, None), |(a, b)| (a, Some(b)));
+    match (table.get(first), rest) {
+        (Some(full), Some(rest)) => format!("{full}.{rest}"),
+        (Some(full), None) => full.clone(),
+        _ => written.to_string(),
+    }
+}
+
+/// Walk every def clause of a module body, with the clause's signature known.
+fn collect_calls(body: Node, cx: &mut CallCx) {
+    let mut cursor = body.walk();
+    for child in body.named_children(&mut cursor) {
+        if child.kind() == "call" {
+            if let Some(f) = fn_from_call(child, cx.src) {
+                clause_calls(child, &f.signature(), cx);
+                continue;
+            }
+        }
+        if child.kind() == "block" {
+            collect_calls(child, cx);
+        }
+    }
+}
+
+/// One clause: everything except its head. `def f(a), do: x` keeps its body in
+/// the arguments' keywords, so only the FIRST argument — the head — is skipped.
+fn clause_calls(clause: Node, caller: &str, cx: &mut CallCx) {
+    let mut cursor = clause.walk();
+    for child in clause.named_children(&mut cursor) {
+        if child.kind() == "arguments" {
+            let mut ac = child.walk();
+            for (i, arg) in child.named_children(&mut ac).enumerate() {
+                if i > 0 {
+                    walk_calls(arg, caller, cx);
+                }
+            }
+        } else if child.kind() != "identifier" {
+            walk_calls(child, caller, cx);
+        }
+    }
+}
+
+fn walk_calls(node: Node, caller: &str, cx: &mut CallCx) {
+    match node.kind() {
+        "call" => visit_call(node, caller, cx),
+        // `&format/1` — a local function captured, not called, but used all the same.
+        "binary_operator" if operator_text(node, cx.src).as_deref() == Some("/") && is_captured(node, cx.src) => {
+            if let (Some(left), Some(right)) = (node.named_child(0), node.named_child(1)) {
+                if left.kind() == "identifier" {
+                    if let Ok(arity) = text(right, cx.src).parse::<u8>() {
+                        push_local(text(left, cx.src), arity, line_of(node), caller, cx);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        walk_calls(child, caller, cx);
+    }
+}
+
+/// Is this `x/2` the operand of a `&` capture?
+fn is_captured(slash: Node, src: &str) -> bool {
+    slash
+        .parent()
+        .filter(|p| p.kind() == "unary_operator")
+        .is_some_and(|p| operator_text(p, src).as_deref() == Some("&"))
+}
+
+fn visit_call(node: Node, caller: &str, cx: &mut CallCx) {
+    let has_args = arguments_of(node).is_some();
+    if let Some(dot) = child_of_kind(node, "dot") {
+        let (Some(left), Some(right)) = (dot.named_child(0), dot.named_child(1)) else {
+            return; // `fun.(x)` — an anonymous function, called
+        };
+        if right.kind() != "identifier" {
+            return;
+        }
+        let written = text(left, cx.src);
+        let module = if written == "__MODULE__" {
+            cx.current.to_string()
+        } else {
+            match left.kind() {
+                "alias" => resolve_alias(cx.table, written),
+                "atom" => written.to_string(), // `:ets.lookup(…)`
+                // `user.name` is a field; `mod.run()` is a call nobody can follow.
+                _ => {
+                    if has_args {
+                        cx.unfollowed += 1;
+                    }
+                    return;
+                }
+            }
+        };
+        // `&Billing.charge/2` — no arguments, and the arity is the capture's.
+        let arity = if !has_args {
+            match node.parent() {
+                Some(p) if p.kind() == "binary_operator" && is_captured(p, cx.src) => {
+                    p.named_child(1).and_then(|n| text(n, cx.src).parse::<u8>().ok()).unwrap_or(0)
+                }
+                _ => call_arity(node, cx.src) as u8,
+            }
+        } else {
+            call_arity(node, cx.src) as u8
+        };
+        cx.calls.push(Call {
+            caller: caller.to_string(),
+            module,
+            fun: text(right, cx.src).to_string(),
+            arity,
+            line: line_of(node),
+        });
+        return;
+    }
+    let Some(name) = call_target(node, cx.src) else { return };
+    if name == "apply" {
+        cx.unfollowed += 1;
+        return;
+    }
+    let arity = call_arity(node, cx.src) as u8;
+    push_local(&name, arity, line_of(node), caller, cx);
+}
+
+/// A local call counts only when the module defines it — `is_nil`, `raise` and
+/// imported functions are not this module's, and guessing would be worse than
+/// leaving them out. A call within a default-argument range is the function's
+/// identity, its top arity.
+fn push_local(name: &str, arity: u8, line: u32, caller: &str, cx: &mut CallCx) {
+    if let Some(f) = cx.locals.iter().find(|f| f.name == name && f.min_arity <= arity && arity <= f.arity) {
+        cx.calls.push(Call {
+            caller: caller.to_string(),
+            module: cx.current.to_string(),
+            fun: f.name.clone(),
+            arity: f.arity,
+            line,
+        });
+    }
+}
+
+/// `use Oban.Worker, …` and `@behaviour MyApp.PaymentProvider`.
+fn collect_uses(body: Node, src: &str, table: &HashMap<String, String>) -> Vec<Use> {
+    let mut out = Vec::new();
+    let mut cursor = body.walk();
+    for child in body.named_children(&mut cursor) {
+        if child.kind() == "call" && call_target(child, src).as_deref() == Some("use") {
+            if let Some(first) = arguments_of(child).and_then(|a| a.named_child(0)) {
+                if first.kind() == "alias" {
+                    out.push(Use { module: resolve_alias(table, text(first, src)), line: line_of(child), how: UseHow::Use });
+                }
+            }
+        } else if attribute_name(child, src).as_deref() == Some("behaviour") {
+            let first = field_or_nth(child, "operand", 0)
+                .and_then(arguments_of)
+                .and_then(|a| a.named_child(0));
+            if let Some(first) = first.filter(|f| f.kind() == "alias") {
+                out.push(Use { module: resolve_alias(table, text(first, src)), line: line_of(child), how: UseHow::Behaviour });
+            }
+        } else if child.kind() == "block" {
+            out.extend(collect_uses(child, src, table));
+        }
+    }
+    out
+}
+
+/// Elixir's standard library, by root namespace — what the query graph inks grey.
+pub fn is_stdlib(module: &str) -> bool {
+    STDLIB.contains(&module.split('.').next().unwrap_or(module))
 }
 
 // ------------------------------------------------------------------ deps ---
@@ -960,6 +1167,143 @@ end
         assert_eq!(parse("").unwrap().modules.len(), 0);
         assert_eq!(parse("x = 1\n").unwrap().modules.len(), 0);
     }
+
+    // ---- calls and uses, for Gloom-lang ----
+
+    fn calls_of(src: &str) -> Vec<String> {
+        let o = parse(src).unwrap();
+        o.modules[0]
+            .calls
+            .iter()
+            .map(|c| format!("{} -> {}.{}/{} @{}", c.caller, c.module, c.fun, c.arity, c.line))
+            .collect()
+    }
+
+    #[test]
+    fn calls_resolve_every_alias_form_and_full_names() {
+        let c = calls_of(
+            "defmodule MyApp.A do\n\
+               alias MyApp.{Repo, Billing}\n\
+               alias MyApp.Accounts.Settings, as: S\n\
+               def f(x) do\n\
+                 Repo.get(x)\n\
+                 Billing.Invoice.new(x)\n\
+                 S.load()\n\
+                 Ecto.Changeset.change(x, a: 1)\n\
+                 __MODULE__.g()\n\
+               end\n\
+               def g, do: :ok\n\
+             end",
+        );
+        assert_eq!(
+            c,
+            vec![
+                "f/1 -> MyApp.Repo.get/1 @5",
+                "f/1 -> MyApp.Billing.Invoice.new/1 @6",
+                "f/1 -> MyApp.Accounts.Settings.load/0 @7",
+                "f/1 -> Ecto.Changeset.change/2 @8",
+                "f/1 -> MyApp.A.g/0 @9",
+            ],
+            "{c:#?}"
+        );
+    }
+
+    #[test]
+    fn a_pipe_adds_one_and_local_calls_count_only_when_defined_here() {
+        let c = calls_of(
+            "defmodule MyApp.A do\n\
+               alias MyApp.Repo\n\
+               def f(x) do\n\
+                 x |> normalize() |> Repo.insert()\n\
+                 is_nil(x)\n\
+               end\n\
+               defp normalize(x), do: x\n\
+             end",
+        );
+        assert_eq!(c, vec!["f/1 -> MyApp.A.normalize/1 @4", "f/1 -> MyApp.Repo.insert/1 @4"], "{c:#?}");
+    }
+
+    #[test]
+    fn the_head_is_not_a_call_but_a_one_liners_body_is() {
+        let c = calls_of(
+            "defmodule MyApp.A do\n  alias MyApp.Repo\n  def f(id), do: Repo.get!(Thing, id)\nend",
+        );
+        assert_eq!(c, vec!["f/1 -> MyApp.Repo.get!/2 @3"], "{c:#?}");
+    }
+
+    #[test]
+    fn captures_are_uses_and_default_arguments_resolve_to_the_identity() {
+        let c = calls_of(
+            "defmodule MyApp.A do\n\
+               alias MyApp.Billing\n\
+               def f(xs) do\n\
+                 Enum.map(xs, &Billing.charge/2)\n\
+                 Enum.map(xs, &g/1)\n\
+                 g(1)\n\
+               end\n\
+               def g(a, b \\\\ nil), do: {a, b}\n\
+             end",
+        );
+        assert_eq!(
+            c,
+            vec![
+                "f/1 -> Enum.map/2 @4",
+                "f/1 -> MyApp.Billing.charge/2 @4",
+                "f/1 -> Enum.map/2 @5",
+                "f/1 -> MyApp.A.g/2 @5",
+                "f/1 -> MyApp.A.g/2 @6",
+            ],
+            "{c:#?}"
+        );
+    }
+
+    #[test]
+    fn fields_are_not_calls_and_dynamic_calls_are_counted_not_followed() {
+        let o = parse(
+            "defmodule MyApp.A do\n\
+               def f(user, mod) do\n\
+                 user.name\n\
+                 mod.run(user)\n\
+                 apply(mod, :run, [user])\n\
+                 fun = fn x -> x end\n\
+                 fun.(1)\n\
+               end\n\
+             end",
+        )
+        .unwrap();
+        assert!(o.modules[0].calls.is_empty(), "{:?}", o.modules[0].calls);
+        assert_eq!(o.modules[0].unfollowed, 2);
+    }
+
+    #[test]
+    fn uses_and_behaviours_are_both_what_a_module_is_built_on() {
+        let o = parse(
+            "defmodule MyApp.Gateway do\n\
+               use Oban.Worker, queue: :default\n\
+               alias MyApp.PaymentProvider\n\
+               @behaviour PaymentProvider\n\
+               def perform(_), do: :ok\n\
+             end",
+        )
+        .unwrap();
+        let u: Vec<String> = o.modules[0].uses.iter().map(|u| format!("{:?} {} @{}", u.how, u.module, u.line)).collect();
+        assert_eq!(u, vec!["Use Oban.Worker @2", "Behaviour MyApp.PaymentProvider @4"], "{u:?}");
+    }
+
+    #[test]
+    fn calls_never_reach_the_wire() {
+        let o = parse("defmodule MyApp.A do\n  def f, do: MyApp.B.g()\nend").unwrap();
+        let json = serde_json::to_string(&o).unwrap();
+        assert!(!json.contains("\"calls\"") && !json.contains("\"uses\""), "{json}");
+    }
+
+    #[test]
+    fn a_broken_file_is_partly_read_not_refused() {
+        let (o, partial) = parse_checked("defmodule MyApp.A do\n  def f(x), do: MyApp.B.g(x\n  def h, do: 1\nend").unwrap();
+        assert!(partial);
+        assert_eq!(o.modules.len(), 1);
+    }
+
 }
 
 

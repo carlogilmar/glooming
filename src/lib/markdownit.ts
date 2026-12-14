@@ -53,6 +53,36 @@ export function createMarkdownIt(
 
   const resolver = refResolver(files, known, labels);
 
+  // ---- Gloom-lang ---------------------------------------------------------
+  // A ```query fence is a question the note asks of the whole project. It is
+  // stored as the question and never the answer (IMPLEMENTATION_PLAN.md §12), so
+  // here it renders as a mount point and the pane puts a live query section in
+  // it. The fence's source lines travel with it: editing the query in place, or
+  // removing it, rewrites exactly those lines of the markdown.
+  const defaultFence =
+    md.renderer.rules.fence ?? ((tokens, idx, opts, _env, self) => self.renderToken(tokens, idx, opts));
+  md.renderer.rules.fence = (tokens, idx, opts, env, self) => {
+    const t = tokens[idx];
+    const info = t.info.trim().split(/\s+/);
+    if (info[0] !== "query") return defaultFence(tokens, idx, opts, env, self);
+    const [from, to] = t.map ?? [0, 0];
+    const form = info[1] === "graph" ? "graph" : "list";
+    return (
+      `<div class="gq" data-q="${escapeHtml(t.content.replace(/\n$/, ""))}" data-form="${form}"` +
+      ` data-from="${from}" data-to="${to}"></div>`
+    );
+  };
+
+  // Every top-level block knows its source lines, so `+ Query` lands in the
+  // markdown right after the block it was offered under.
+  md.core.ruler.push("source_lines", (state) => {
+    for (const t of state.tokens) {
+      if (t.level === 0 && t.map && t.nesting !== -1 && t.type !== "fence") {
+        t.attrSet("data-to", String(t.map[1]));
+      }
+    }
+  });
+
   const defaultInline =
     md.renderer.rules.code_inline ??
     ((tokens, idx, opts, _env, self) => self.renderToken(tokens, idx, opts));

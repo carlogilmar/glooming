@@ -8,6 +8,9 @@ pub mod git;
 pub mod db;
 
 pub mod index;
+// The project model and Gloom-lang (IMPLEMENTATION_PLAN.md §12).
+pub mod model;
+pub mod query;
 // Public so the integration tests in tests/ can exercise the pipeline directly.
 pub mod parse;
 
@@ -23,7 +26,7 @@ pub fn run() {
         .setup(|app| {
             let path = db::default_db_path()?;
             let pool = tauri::async_runtime::block_on(db::open_pool(&path))?;
-            app.manage(AppState { pool });
+            app.manage(AppState { pool, models: Default::default() });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -47,6 +50,11 @@ pub fn run() {
             commands::projects::forget_project,
             commands::projects::project_files,
             commands::projects::project_index,
+            commands::query::model_build,
+            commands::query::model_refresh,
+            commands::query::run_query,
+            commands::query::analyze_query,
+            commands::query::gloom_lang,
         ])
         .run(tauri::generate_context!())
         .expect("error while running lgtm");

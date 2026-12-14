@@ -1,0 +1,1209 @@
+<script lang="ts">
+  // One Gloom-lang query in a gloom: ▶, the editor, `?`, ×; under it one line —
+  // how much came back, live or edited, List / Graph — and then the answer.
+  // `mockup/ask.html` is the contract; IMPLEMENTATION_PLAN.md §12 the reasoning.
+  //
+  // The gloom stores the QUESTION (a ```query fence) and never the answer, so it
+  // runs when it mounts and again whenever the project model moves — a gloom is
+  // never out of date. Everything about the language — colours, completion,
+  // the steps, the answer — comes from Rust (`src-tauri/src/query/`); this
+  // component only draws it.
+  //
+  // Mounted by DocPane into the note's rendered HTML (`mount()`), and moved, not
+  // remounted, when the note re-renders, so a pin or a half-typed query
+  // survives the note changing around it.
+  import { onMount, tick, untrack } from "svelte";
+  import * as ipc from "$lib/ipc";
+  import type { Answer, QItem, QOption, QToken, StepDoc } from "$lib/ipc";
+  import { model } from "$lib/stores/model.svelte";
+  import { focus, type Span } from "$lib/stores/focus.svelte";
+  import { chainSvg, deep, fnId, keyOf, listRows, pinOf, reachSvg, through, treeRows, type Row } from "$lib/queryGraph";
+  import GloomLangGuide from "$lib/components/GloomLangGuide.svelte";
+
+  type Form = "list" | "graph";
+
+  let {
+    query,
+    form = "list",
+    autofocus = false,
+    onchange,
+    onremove,
+    onopen,
+  }: {
+    query: string;
+    form?: Form;
+    autofocus?: boolean;
+    /** The query was run, or its form changed — store it in the note. */
+    onchange: (query: string, form: Form) => void;
+    onremove: () => void;
+    /** Show this in the code pane. */
+    onopen: (path: string, spans: Span[], sig: string, related?: Span[]) => void;
+  } = $props();
+
+  // The component owns its query once mounted: the note is told on ▶.
+  let text = $state(untrack(() => query));
+  let ran = $state(untrack(() => query));
+  let shape = $state<Form>(untrack(() => form));
+  let answer = $state.raw<Answer | null>(null);
+  let fresh = $state.raw<Set<string>>(new Set());
+  let tokens = $state.raw<QToken[]>([]);
+  let options = $state.raw<QOption[]>([]);
+  let kindAt = $state<string | null>(null);
+  let sel = $state(0);
+  let menuX = $state(0);
+  let menuY = $state(0);
+  let helpOpen = $state(false);
+  let guideOpen = $state(false);
+  let pin = $state<string | null>(null);
+  let hover = $state<string | null>(null);
+
+  // Bookkeeping only this component reads — plain, never $state.
+  let start = 0;
+  let seq = 0;
+  let prev: Set<string> | null = null;
+  let chW = 0;
+
+  let ta = $state<HTMLTextAreaElement | null>(null);
+  let edEl = $state<HTMLDivElement | null>(null);
+  let graphEl = $state<HTMLDivElement | null>(null);
+  let root = $state<HTMLDivElement | null>(null);
+
+  const dirty = $derived(!!ran.trim() && text !== ran);
+  /**
+   * Being typed in. Otherwise the query shows COMPACT — one line, each name as
+   * its shortest unique form with the full one in a tooltip, the note's chip
+   * rule: `CommonStages.decode_message/2 |> called_by()`. Written out in full
+   * (`ImpactPipeline.Shared.CommonStages.decode_message/2`) it wrapped and broke
+   * the moment the pane got narrow. The text stored is always the full name.
+   */
+  let typing = $state(untrack(() => autofocus || !query.trim()));
+  const collapsed = $derived(focus.reading);
+  const projectPath = $derived(model.path);
+
+  // ---- running -------------------------------------------------------------
+
+  // Reads the model's generation and `ran`; writes `answer` (through `take`, in
+  // a promise — not a tracked read).
+  $effect(() => {
+    const p = model.path;
+    const g = model.generation;
+    const q = ran;
+    if (!p || !q.trim() || !g) {
+      untrack(() => (answer = null));
+      return;
+    }
+    let live = true;
+    ipc.runQuery(p, q).then((a) => live && take(a)).catch(() => {});
+    return () => {
+      live = false;
+    };
+  });
+
+  function take(a: Answer) {
+    const keys = new Set(a.items.map(keyOf));
+    fresh = prev ? new Set([...keys].filter((k) => !prev!.has(k))) : new Set();
+    prev = keys;
+    // A pin outlives a code change only if what it pinned is still there.
+    if (pin && !a.items.some((i) => pinOf(i) === pin || keyOf(i) === pin) && a.origin && fnId(a.origin.module, a.origin.fun ?? "", a.origin.arity ?? 0) !== pin) pin = null;
+    answer = a;
+  }
+
+  function run() {
+    ran = text;
+    menuClose();
+    onchange(text, shape);
+  }
+
+  function setShape(f: Form) {
+    shape = f;
+    onchange(ran || text, f);
+  }
+
+  // ---- the editor ----------------------------------------------------------
+
+  /** The query, one line, names shortened — see `typing`. */
+  const compact = $derived.by(() => {
+    const lab = answer?.labels ?? {};
+    let out = "";
+    let last = 0;
+    let first = true;
+    for (const t of tokens) {
+      if (t.start < last || t.end > text.length) continue;
+      out += esc(text.slice(last, t.start).replace(/\s+/g, " "));
+      const word = text.slice(t.start, t.end);
+      let shown = word;
+      const inWithin = /within\(\s*$/.test(text.slice(0, t.start));
+      if (t.kind === "ref" && !inWithin) {
+        const m = word.match(/^([A-Z]\w*(?:\.[A-Z]\w*)*)(.*)$/);
+        if (m) shown = (lab[m[1]] ?? m[1].split(".").pop()) + m[2];
+      }
+      // The thing the query starts from is a reference like a chip in prose:
+      // clicking it opens its code. Only the first name — a `within(…)` part of
+      // the app is a namespace, not somewhere to go.
+      const src = t.kind === "ref" && !inWithin && first && !t.bad;
+      if (t.kind === "ref" && !inWithin) first = false;
+      const title = src ? ` title="${esc(word)} — open the code"` : shown !== word ? ` title="${esc(word)}"` : "";
+      out += `<span class="t-${t.kind}${t.bad ? " bad" : ""}${src ? " go" : ""}"${title}>${esc(shown)}</span>`;
+      last = t.end;
+    }
+    return out + esc(text.slice(last).replace(/\s+/g, " "));
+  });
+
+  /** The query's own reference, clicked: its code, as a chip in prose opens it. */
+  function openOrigin(): boolean {
+    const o = answer?.origin;
+    if (!o?.path) return false;
+    if (o.fun && o.line && o.end) onopen(o.path, [{ start: o.line, end: o.end }], fnId(o.module, o.fun, o.arity ?? 0));
+    else onopen(o.path, [], o.module);
+    return true;
+  }
+
+  function onCompactClick(e: MouseEvent) {
+    if ((e.target as Element).closest(".go") && openOrigin()) return;
+    void edit();
+  }
+
+  async function edit() {
+    if (collapsed) return;
+    typing = true;
+    await tick();
+    ta?.focus();
+    ta?.setSelectionRange(text.length, text.length);
+  }
+
+  const esc = (s: string) => s.replace(/[&<>"]/g, (c) => (c === "&" ? "&amp;" : c === "<" ? "&lt;" : c === ">" ? "&gt;" : "&quot;"));
+
+  /** The mirror under the textarea: the same text, with names as badges. */
+  const painted = $derived.by(() => {
+    let out = "";
+    let last = 0;
+    for (const t of tokens) {
+      if (t.start < last || t.end > text.length) continue;
+      out += esc(text.slice(last, t.start));
+      out += `<span class="t-${t.kind}${t.bad ? " bad" : ""}">${esc(text.slice(t.start, t.end))}</span>`;
+      last = t.end;
+    }
+    return out + esc(text.slice(last)) + "\n";
+  });
+
+  // Reads `text`; writes the textarea's height, never state.
+  $effect(() => {
+    text;
+    typing;
+    if (!ta) return;
+    ta.style.height = "auto";
+    ta.style.height = `${ta.scrollHeight}px`;
+  });
+
+  // Badges depend on the model: colour again when it moves.
+  $effect(() => {
+    model.generation;
+    untrack(() => void analyze(false));
+  });
+
+  async function analyze(openMenu: boolean) {
+    const p = projectPath;
+    if (!p) return;
+    const n = ++seq;
+    const caret = ta?.selectionStart ?? text.length;
+    const a = await ipc.analyzeQuery(p, text, caret).catch(() => null);
+    if (!a || n !== seq) return;
+    tokens = a.tokens;
+    kindAt = a.kind;
+    if (!openMenu) return;
+    options = a.options;
+    start = a.start;
+    sel = 0;
+    if (options.length) placeMenu();
+  }
+
+  /** Under the caret: the editor is monospace, so a column is a width. */
+  function placeMenu() {
+    if (!edEl) return;
+    if (!chW) {
+      const s = document.createElement("span");
+      s.style.cssText = "position:absolute;visibility:hidden;white-space:pre;font:inherit";
+      s.textContent = "M".repeat(40);
+      edEl.appendChild(s);
+      chW = s.getBoundingClientRect().width / 40 || 7.8;
+      s.remove();
+    }
+    const lines = text.slice(0, start).split("\n");
+    const col = lines[lines.length - 1].length;
+    const width = edEl.clientWidth - 12;
+    const cols = Math.max(1, Math.floor(width / chW));
+    const visual = lines.slice(0, -1).reduce((n, l) => n + Math.max(1, Math.ceil(l.length / cols)), 0) + Math.floor(col / cols);
+    menuY = edEl.offsetTop + 3 + (visual + 1) * 22 + 2;
+    menuX = Math.min(edEl.offsetLeft + 6 + (col % cols) * chW, (root?.clientWidth ?? 600) - 320);
+  }
+
+  function menuClose() {
+    options = [];
+  }
+
+  async function accept(i: number) {
+    const o = options[i];
+    if (!o || !ta) return;
+    const caret = ta.selectionStart;
+    text = text.slice(0, start) + o.insert + text.slice(caret);
+    const at = start + o.insert.length - o.back;
+    await tick();
+    ta.focus();
+    ta.setSelectionRange(at, at);
+    if (o.reopen) void analyze(true);
+    else {
+      menuClose();
+      void analyze(false);
+    }
+  }
+
+  function onKey(e: KeyboardEvent) {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      run();
+      return;
+    }
+    if (options.length) {
+      if (e.key === "ArrowDown") return (e.preventDefault(), (sel = (sel + 1) % options.length));
+      if (e.key === "ArrowUp") return (e.preventDefault(), (sel = (sel - 1 + options.length) % options.length));
+      if (e.key === "Tab" || e.key === "Enter") return (e.preventDefault(), void accept(sel));
+      if (e.key === "Escape") return (e.preventDefault(), e.stopPropagation(), menuClose());
+    }
+    if (e.key === "Tab") e.preventDefault();
+    if (e.key === "Escape") ta?.blur();
+    // Typing is not for the note around it: the note takes Enter and Space as
+    // "select this", which would swallow them here. ⌘-keys still reach the shell.
+    if (!(e.metaKey || e.ctrlKey)) e.stopPropagation();
+  }
+
+  onMount(() => {
+    if (autofocus && ta) {
+      ta.focus();
+      void analyze(true);
+    }
+    void ipc.gloomLang().then((s) => (steps = s)).catch(() => {});
+  });
+
+  // ---- the answer ----------------------------------------------------------
+
+  let steps = $state.raw<StepDoc[]>([]);
+  const items = $derived(answer?.items ?? []);
+  const labels = $derived(answer?.labels ?? {});
+  const many = $derived(answer?.kind === "sites" || answer?.kind === "modules" || answer?.kind === "functions");
+  const graphable = $derived(!!answer?.origin && many && items.length > 0 && items[0].kind !== "fn");
+  const rows = $derived<Row[]>(answer?.kind === "verdict" || !deep(items) ? listRows(items, labels) : treeRows(items, labels));
+  const svg = $derived(
+    shape === "graph" && graphable && answer?.origin
+      ? deep(items)
+        ? chainSvg(items, labels, fresh)
+        : reachSvg(items, answer.origin, labels, fresh)
+      : "",
+  );
+
+  const count = $derived.by(() => {
+    if (!answer || answer.status !== "ok") return "";
+    if (answer.kind === "verdict") return answer.holds ? "✓ holds" : "✗ broken";
+    if (answer.kind === "fnref" || answer.kind === "modref") return answer.kind === "fnref" ? "a function" : "a module";
+    const n = items.length;
+    const w = { sites: ["site", "sites"], modules: ["module", "modules"], functions: ["function", "functions"] }[answer.kind as "sites"] ?? ["", ""];
+    const hops = answer.depth > 1 ? Math.max(0, ...items.map((i) => (i.kind === "site" ? i.hop : 1))) : 0;
+    return `${n} ${n === 1 ? w[0] : w[1]}${hops > 1 ? ` · ${hops} hops` : ""}`;
+  });
+
+  /** What the answer cannot see, said once under it. */
+  const blind = $derived.by(() => {
+    if (!answer || answer.status !== "ok") return "";
+    const out: string[] = [];
+    if (answer.unfollowed && (answer.kind === "sites" || answer.kind === "verdict"))
+      out.push(`${answer.unfollowed} dynamic call${answer.unfollowed === 1 ? "" : "s"} in the project cannot be followed`);
+    if (answer.partial) out.push(`${answer.partial} file${answer.partial === 1 ? "" : "s"} only partly read`);
+    if (answer.skipped) out.push(`${answer.skipped} skipped`);
+    return out.join(" · ");
+  });
+
+  const codeify = (m: string) => esc(m).replace(/`([^`]+)`/g, "<code>$1</code>");
+
+  function open(it: QItem) {
+    if (it.kind === "site") {
+      const related = it.caller ? [{ start: it.caller.line, end: it.caller.end }] : [];
+      onopen(it.path, [{ start: it.line, end: it.line }], `${it.module}@${it.line}`, related);
+    } else if (it.kind === "module") {
+      onopen(it.path, it.how ? [{ start: it.line, end: it.line }] : [], it.module);
+    } else {
+      onopen(it.path, [{ start: it.line, end: it.end }], fnId(it.module, it.name, it.arity));
+    }
+  }
+
+  /** A function named by identity, wherever the answer knows it from. */
+  function openId(id: string) {
+    const o = answer?.origin;
+    if (o && o.path && fnId(o.module, o.fun ?? "", o.arity ?? 0) === id && o.line && o.end) {
+      return onopen(o.path, [{ start: o.line, end: o.end }], id);
+    }
+    for (const it of items) {
+      if (it.kind !== "site") continue;
+      if (it.caller && fnId(it.module, it.caller.name, it.caller.arity) === id)
+        return onopen(it.path, [{ start: it.caller.line, end: it.caller.end }], id);
+      const t = it.target;
+      if (t.path && t.line && t.end && fnId(t.module, t.fun, t.arity) === id) return onopen(t.path, [{ start: t.line, end: t.end }], id);
+    }
+    if (o?.path && !o.fun) onopen(o.path, [], o.module);
+  }
+
+  function openRow(r: Row) {
+    if (r.at != null) open(items[r.at]);
+    else if (r.root) openId(`${r.root.module}.${r.root.fun}`);
+  }
+
+  // ---- graph: hover traces, a click pins ------------------------------------
+
+  function nodeOf(t: EventTarget | null): HTMLElement | null {
+    return (t as Element | null)?.closest?.<HTMLElement>("[data-node]") ?? null;
+  }
+
+  function graphClick(e: MouseEvent) {
+    const n = nodeOf(e.target);
+    if (!n) return void (pin = null);
+    const id = n.dataset.node ?? "";
+    pin = pin === id ? null : id;
+    if (!pin) return;
+    if (n.dataset.k != null) open(items[Number(n.dataset.k)]);
+    else if (n.dataset.mod && n.dataset.f) openId(`${n.dataset.mod}.${n.dataset.f}`);
+  }
+
+  // Reads hover / pin / svg; writes classes on the drawn markup, never state.
+  // Every path through the node lights — what leads to it and where it goes —
+  // and keeps flowing while you read the code it opened.
+  $effect(() => {
+    const id = hover ?? pin;
+    const p = pin;
+    svg;
+    const el = graphEl?.querySelector("svg.reach");
+    if (!el) return;
+    const edges = [...el.querySelectorAll<SVGElement>(".edge")].map((e) => ({ from: e.dataset.from ?? "", to: e.dataset.to ?? "" }));
+    const lit = id ? through(edges, id) : new Set<string>();
+    const on = new Set<string>(id ? [id] : []);
+    el.classList.toggle("focusing", !!id);
+    for (const e of el.querySelectorAll<SVGElement>(".edge, .head")) {
+      const yes = lit.has(`${e.dataset.from}→${e.dataset.to}`);
+      e.classList.toggle("lit", yes);
+      if (yes) {
+        on.add(e.dataset.from ?? "");
+        on.add(e.dataset.to ?? "");
+      }
+    }
+    for (const n of el.querySelectorAll<SVGElement>("[data-node]")) {
+      n.classList.toggle("lit", !!id && on.has(n.dataset.node ?? ""));
+      n.classList.toggle("pinned", !!p && n.dataset.node === p);
+    }
+  });
+
+  // ---- the ? card ----------------------------------------------------------
+
+  const fitsHere = (s: StepDoc) => {
+    if (!kindAt || s.source) return false;
+    const want = kindAt === "fnref" ? ["ref"] : kindAt === "modref" ? ["ref", "module"] : [kindAt];
+    return s.takes.some((t) => want.includes(t));
+  };
+</script>
+
+<div class="qc" class:dirty class:broken={answer?.kind === "verdict" && answer.holds === false} class:collapsed bind:this={root}>
+  <div class="top">
+    {#if !collapsed}
+      <button class="play" onclick={run} title="Run (⌘↵)" aria-label="Run">
+        <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1 0 L10 5 L1 10z" /></svg>
+      </button>
+    {/if}
+    {#if !typing || collapsed}
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+      <div class="compact" title={text} onclick={onCompactClick}>{@html compact}</div>
+    {/if}
+    <div class="ed" class:gone={!typing || collapsed} bind:this={edEl}>
+      <pre aria-hidden="true">{@html painted}</pre>
+      <textarea
+        bind:this={ta}
+        bind:value={text}
+        rows="1"
+        spellcheck="false"
+        readonly={collapsed}
+        placeholder="MyApp.Billing.charge/2 |> called_by()"
+        oninput={() => void analyze(true)}
+        onclick={() => void analyze(true)}
+        onkeydown={onKey}
+        onfocus={() => (typing = true)}
+        onblur={() =>
+          setTimeout(() => {
+            if (document.activeElement === ta) return;
+            menuClose();
+            if (text.trim()) typing = false;
+          }, 120)}
+      ></textarea>
+    </div>
+    {#if !collapsed}
+      <button class="qbtn" onclick={() => (helpOpen = !helpOpen)} title="What can I write?">?</button>
+      <button class="qbtn x" onclick={onremove} title="Remove this query">×</button>
+    {/if}
+  </div>
+
+  {#if options.length && !collapsed}
+    <div class="menu" style:left="{menuX}px" style:top="{menuY}px" role="listbox">
+      {#each options as o, i (i)}
+        {#if i === 0 || options[i - 1].head !== o.head}<div class="mh">{o.head}</div>{/if}
+        <!-- svelte-ignore a11y_click_events_have_key_events -->
+        <div class="mo" class:on={i === sel} role="option" tabindex="-1" aria-selected={i === sel} onmousedown={(e) => (e.preventDefault(), void accept(i))}>
+          <b>{o.label}</b><span>{o.hint}</span>{#if o.ty}<i>{o.ty}</i>{/if}
+        </div>
+      {/each}
+    </div>
+  {/if}
+
+  {#if helpOpen && !collapsed}
+    <div class="help">
+      <h4>Start from</h4>
+      <div class="r"><b>MyApp.Billing.charge/2</b><span class="ty">a function</span><span class="d">a module or function by its full name — or the shortest unique part, as in prose</span></div>
+      {#each steps.filter((s) => s.source) as s (s.name)}
+        <div class="r"><b>{s.name}()</b><span class="ty">→ {s.gives}</span><span class="d">{s.doc}</span><code>{s.ex}</code></div>
+      {/each}
+      <h4>Then steps{kindAt ? ` — lit: what takes ${kindAt === "fnref" ? "a function" : kindAt === "modref" ? "a module" : kindAt}` : ""}</h4>
+      {#each steps.filter((s) => !s.source) as s (s.name)}
+        <div class="r" class:on={fitsHere(s)}>
+          <b>{s.name}({s.arg && !s.optional ? s.arg : ""})</b><span class="ty">{s.takes.join(" | ")} → {s.gives}</span><span class="d">{s.doc}</span><code>{s.ex}</code>
+        </div>
+      {/each}
+      <div class="tip">
+        <kbd>|&gt;</kbd> then completion offers only the steps that fit · <kbd>⌘↵</kbd> runs ·
+        <button class="link" onclick={() => ((helpOpen = false), (guideOpen = true))}>The Gloom-lang guide →</button>
+      </div>
+    </div>
+  {/if}
+
+  {#if !collapsed && ran.trim()}
+    <div class="out">
+      <div class="strip">
+        {#if !model.generation}
+          <span class="stale">reading the project…</span>
+        {:else if answer?.status === "ok"}
+          <span class="count">{count}</span>
+        {/if}
+        <span class="sp"></span>
+        {#if model.generation}
+          {#if dirty}<span class="stale">edited — ▶ to run</span>{:else}<span class="live">● live</span>{/if}
+        {/if}
+        {#if many}
+          <div class="seg">
+            <button class:on={shape === "list"} onclick={() => setShape("list")}>List</button>
+            <button class:on={shape === "graph"} disabled={!graphable} title={graphable ? "" : "A graph needs one module or function to draw around"} onclick={() => setShape("graph")}>Graph</button>
+          </div>
+        {/if}
+      </div>
+      <div class="res" class:whole={!!svg}>
+        {#if !model.generation}
+          <div class="wait">The answer comes from every file, so it waits for all of them.</div>
+        {:else if answer?.status === "error" && answer.error}
+          <div class="err">{@html codeify(answer.error.message)}</div>
+        {:else if answer?.kind === "fnref" || answer?.kind === "modref"}
+          <div class="wait">{answer.origin?.module}{answer.origin?.fun ? `.${answer.origin.fun}` : ""} — add a step with <code>|&gt;</code>.</div>
+        {:else if answer?.kind === "verdict"}
+          <div class="claim" class:ok={answer.holds}>
+            <span class="badge">{answer.holds ? "✓ Holds" : "✗ Broken"}</span>
+            <span class="s">{answer.holds ? "Nothing found — checked against the whole project, just now." : `${items.length} ${items.length === 1 ? "place breaks" : "places break"} it:`}</span>
+          </div>
+          {#each rows as r (r.key)}
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+            <div class="row" class:new={fresh.has(r.key)} onclick={() => openRow(r)}>
+              <span class="nm" title={r.full}>{r.name}</span><span class="wh" title={r.whereFull}>{r.where}</span>
+            </div>
+          {/each}
+        {:else if answer && !items.length}
+          <div class="wait">Nothing.</div>
+        {:else if svg}
+          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+          <div
+            class="graph"
+            bind:this={graphEl}
+            onclick={graphClick}
+            onmouseover={(e) => (hover = nodeOf(e.target)?.dataset.node ?? null)}
+            onmouseleave={() => (hover = null)}
+            onfocus={() => {}}
+          >{@html svg}</div>
+        {:else}
+          {#each rows as r (r.key)}
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+            <div class="row" class:tree={!!r.branch || !!r.root} class:root={!!r.root} class:new={fresh.has(r.key)} onclick={() => openRow(r)}>
+              {#if r.branch}<span class="br">{r.branch}</span>{/if}
+              <span class="nm" title={r.full}>{r.name}</span><span class="wh" title={r.whereFull}>{r.where}</span>{#if r.tag}<span class="tag">{r.tag}</span>{/if}
+            </div>
+          {/each}
+        {/if}
+        {#if blind}<div class="blind">{blind}</div>{/if}
+      </div>
+    </div>
+  {/if}
+</div>
+
+{#if guideOpen}
+  <GloomLangGuide onclose={() => (guideOpen = false)} />
+{/if}
+
+<style>
+  .qc {
+    position: relative;
+    margin: 6px 0 14px;
+    border: 1px solid var(--doc-line);
+    border-radius: 10px;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--sans);
+  }
+  :global(.dark) .qc {
+    background: var(--bg-raised);
+  }
+  .qc:focus-within {
+    border-color: color-mix(in srgb, var(--ask) 50%, var(--doc-line));
+  }
+  .qc.broken {
+    border-color: color-mix(in srgb, var(--priv) 55%, var(--doc-line));
+  }
+  .qc.collapsed {
+    background: transparent;
+  }
+  .top {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px;
+  }
+  .collapsed .top {
+    padding: 4px 10px;
+  }
+  .play {
+    flex: none;
+    width: 26px;
+    height: 26px;
+    margin-top: 1px;
+    border: 0;
+    border-radius: 50%;
+    background: var(--ask);
+    color: var(--bg);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+  }
+  .play svg {
+    width: 10px;
+    height: 10px;
+    margin-left: 2px;
+    fill: currentColor;
+  }
+  .dirty .play {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--ask) 25%, transparent);
+  }
+  /* Not being typed in: one line, short names, the full query in the tooltip. */
+  .compact {
+    flex: 1;
+    min-width: 0;
+    padding: 3px 6px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font: 13px/22px var(--mono);
+    cursor: text;
+    border-radius: 6px;
+  }
+  .compact:hover {
+    background: var(--bg-inset);
+  }
+  .collapsed .compact {
+    font-size: 12px;
+    line-height: 20px;
+    cursor: default;
+  }
+  .collapsed .compact:hover {
+    background: none;
+  }
+  .compact :global(.t-pipe) {
+    color: var(--fg-faint);
+  }
+  .compact :global(.t-step) {
+    color: var(--ask);
+    font-weight: 600;
+  }
+  .compact :global(.t-str) {
+    color: var(--syn-str);
+  }
+  .compact :global(.t-ref) {
+    color: var(--accent);
+  }
+  /* The name the query starts from is a badge, and a way to its code. */
+  .compact :global(.go) {
+    padding: 0 4px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+    cursor: pointer;
+  }
+  .compact :global(.go:hover) {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+  }
+  .collapsed .compact :global(.go) {
+    cursor: pointer;
+  }
+  .compact :global(.bad) {
+    color: var(--priv);
+    text-decoration: wavy underline var(--priv) 1px;
+    text-underline-offset: 3px;
+  }
+  .ed.gone {
+    display: none;
+  }
+  .ed {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    font: 13px/22px var(--mono);
+  }
+  .collapsed .ed {
+    font-size: 12px;
+    line-height: 20px;
+  }
+  .ed pre,
+  .ed textarea {
+    margin: 0;
+    padding: 3px 6px;
+    font: inherit;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    border: 0;
+    letter-spacing: 0;
+    tab-size: 2;
+  }
+  .ed pre {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    color: var(--fg);
+  }
+  .ed textarea {
+    position: relative;
+    display: block;
+    width: 100%;
+    resize: none;
+    overflow: hidden;
+    background: transparent;
+    color: transparent;
+    caret-color: var(--fg);
+    outline: none;
+  }
+  .ed textarea::placeholder {
+    color: var(--fg-faint);
+  }
+  .ed :global(.t-pipe) {
+    color: var(--fg-faint);
+  }
+  .ed :global(.t-step) {
+    color: var(--ask);
+    font-weight: 600;
+  }
+  .ed :global(.t-str) {
+    color: var(--syn-str);
+  }
+  .ed :global(.t-ref) {
+    border-radius: 4px;
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+  .ed :global(.bad) {
+    color: var(--priv);
+    background: color-mix(in srgb, var(--priv) 9%, transparent);
+    box-shadow: none;
+    text-decoration: wavy underline var(--priv) 1px;
+    text-underline-offset: 3px;
+  }
+  .qbtn {
+    flex: none;
+    width: 24px;
+    height: 24px;
+    margin-top: 2px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--fg-faint);
+    cursor: pointer;
+    font-size: 12px;
+  }
+  .qbtn:hover {
+    border-color: var(--line);
+    color: var(--fg);
+  }
+  .qbtn.x {
+    opacity: 0;
+  }
+  .qc:hover .qbtn.x,
+  .qbtn.x:focus-visible {
+    opacity: 1;
+  }
+
+  .menu {
+    position: absolute;
+    z-index: 20;
+    min-width: 300px;
+    max-width: 440px;
+    max-height: 250px;
+    overflow: auto;
+    padding: 4px 0;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    box-shadow: 0 10px 30px rgba(10, 12, 16, 0.18);
+  }
+  .mh,
+  .help h4 {
+    padding: 4px 12px 2px;
+    margin: 0;
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--fg-faint);
+  }
+  .mo {
+    display: flex;
+    gap: 10px;
+    align-items: baseline;
+    padding: 4px 12px;
+    cursor: pointer;
+    font-size: 12px;
+  }
+  .mo.on {
+    background: color-mix(in srgb, var(--ask) 13%, transparent);
+  }
+  .mo b {
+    font: 500 12px var(--mono);
+    white-space: nowrap;
+  }
+  .mo span {
+    color: var(--fg-faint);
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .mo i {
+    margin-left: auto;
+    flex: none;
+    font: normal 10.5px var(--mono);
+    color: var(--ask);
+  }
+
+  .help {
+    position: absolute;
+    right: 8px;
+    top: 40px;
+    z-index: 15;
+    width: 440px;
+    padding: 10px 0 8px;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    box-shadow: 0 14px 40px rgba(10, 12, 16, 0.2);
+    font-size: 12px;
+  }
+  .help h4 {
+    margin-top: 6px;
+  }
+  .help .r {
+    display: grid;
+    grid-template-columns: 128px 1fr;
+    gap: 2px 10px;
+    padding: 4px 14px;
+  }
+  .help .r.on {
+    background: color-mix(in srgb, var(--ask) 10%, transparent);
+  }
+  .help .r b {
+    font: 600 12px var(--mono);
+    color: var(--ask);
+  }
+  .help .ty {
+    font: 10.5px var(--mono);
+    color: var(--fg-dim);
+  }
+  .help .d,
+  .help code {
+    grid-column: 2;
+    color: var(--fg-dim);
+  }
+  .help code {
+    font: 11px var(--mono);
+    color: var(--fg-faint);
+  }
+  .tip {
+    margin: 8px 14px 0;
+    color: var(--fg-faint);
+    font-size: 11px;
+  }
+  .link {
+    border: 0;
+    padding: 0;
+    background: none;
+    color: var(--ask);
+    cursor: pointer;
+    font: inherit;
+  }
+  kbd {
+    font: 10px var(--mono);
+    border: 1px solid var(--line);
+    border-bottom-width: 2px;
+    border-radius: 4px;
+    padding: 0 4px;
+  }
+
+  .strip {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border-top: 1px solid var(--line-soft);
+    background: var(--bg-raised);
+    font-size: 11px;
+  }
+  .dirty .strip,
+  .dirty .res {
+    opacity: 0.45;
+  }
+  .count {
+    color: var(--fg-dim);
+    font-variant-numeric: tabular-nums;
+  }
+  .sp {
+    flex: 1;
+  }
+  .live {
+    color: var(--gloom-deep);
+    margin-right: 6px;
+  }
+  .stale {
+    color: var(--fg-dim);
+    margin-right: 6px;
+  }
+  .seg {
+    display: flex;
+    flex: none;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--bg);
+  }
+  .seg button {
+    padding: 2px 8px;
+    border: 0;
+    background: transparent;
+    color: var(--fg-dim);
+    font-size: 10.5px;
+    cursor: pointer;
+  }
+  .seg button + button {
+    border-left: 1px solid var(--line);
+  }
+  .seg button.on {
+    background: var(--bg-inset);
+    color: var(--fg);
+    font-weight: 600;
+  }
+  .seg button:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+  .res {
+    max-height: 340px;
+    overflow: auto;
+    padding: 2px 0 4px;
+    border-top: 1px solid var(--line-soft);
+  }
+  /* A graph is not scrolled inside its box: it is fitted to the pane, whole. */
+  .res.whole {
+    max-height: none;
+    overflow: visible;
+  }
+  .err {
+    padding: 9px 12px;
+    font-size: 12px;
+    color: var(--priv);
+  }
+  .wait,
+  .blind {
+    padding: 9px 12px;
+    font-size: 12px;
+    color: var(--fg-faint);
+    font-style: italic;
+  }
+  .blind {
+    padding-top: 4px;
+    font-size: 11px;
+  }
+  .err :global(code),
+  .wait code {
+    font: 11.5px var(--mono);
+  }
+  .row {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    padding: 4px 12px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .row:hover {
+    background: color-mix(in srgb, var(--accent) 7%, transparent);
+  }
+  .row .nm {
+    font-family: var(--mono);
+  }
+  .row .wh {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font: 11px var(--mono);
+    color: var(--fg-dim);
+  }
+  .row .tag {
+    flex: none;
+    font: 10.5px var(--mono);
+    color: var(--ask);
+  }
+  .row.tree {
+    gap: 0;
+    padding-top: 1px;
+    padding-bottom: 1px;
+  }
+  .row.tree .nm {
+    margin-right: 12px;
+  }
+  .row.root {
+    padding-top: 5px;
+  }
+  .row.root .nm {
+    font-weight: 600;
+  }
+  .br {
+    flex: none;
+    font: 12px var(--mono);
+    white-space: pre;
+    color: var(--fg-faint);
+  }
+  /* A result the last code change brought in: one wash, then nothing. */
+  .row.new {
+    animation: newrow 1.6s var(--ease-out);
+  }
+  @keyframes newrow {
+    0%,
+    30% {
+      background: color-mix(in srgb, var(--ask) 22%, transparent);
+    }
+    100% {
+      background: transparent;
+    }
+  }
+  .claim {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 12px;
+    font-size: 12.5px;
+  }
+  .claim .badge {
+    padding: 2px 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--priv);
+    background: color-mix(in srgb, var(--priv) 15%, transparent);
+  }
+  .claim.ok .badge {
+    color: var(--pub);
+    background: color-mix(in srgb, var(--pub) 13%, transparent);
+  }
+  .claim .s {
+    color: var(--fg-dim);
+  }
+
+  /* The Woop's reach diagram, asked a question — its tokens, its rules. */
+  .graph :global(svg.reach) {
+    display: block;
+    width: 100%;
+    height: auto;
+    /* Scaled down to fit the window, never cropped: the viewBox meets the box. */
+    max-height: 62vh;
+    margin: 4px 0 2px;
+  }
+  .graph :global(.bound) {
+    fill: none;
+    stroke: var(--line);
+    stroke-width: 1.5;
+  }
+  .graph :global(.bound.ext) {
+    stroke-dasharray: 4 4;
+  }
+  .graph :global(.bound-label) {
+    font: 11px var(--mono);
+    fill: var(--fg-faint);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .graph :global(.bound-label.lib) {
+    fill: var(--mark);
+  }
+  .graph :global(.fn),
+  .graph :global(.rfn) {
+    cursor: pointer;
+  }
+  .graph :global(.fn-name) {
+    font: 12.5px var(--mono);
+    fill: var(--fg);
+  }
+  .graph :global(.fn-line) {
+    font: 9.5px var(--mono);
+    fill: var(--fg-faint);
+  }
+  .graph :global(.fn-hit),
+  .graph :global(.rfn-hit) {
+    fill: var(--bg-inset);
+    opacity: 0;
+  }
+  .graph :global(.fn:hover .fn-hit),
+  .graph :global(.rfn:hover .rfn-hit) {
+    opacity: 1;
+  }
+  .graph :global(.pinned .fn-hit),
+  .graph :global(.pinned .rfn-hit) {
+    opacity: 1;
+    fill: color-mix(in srgb, var(--ask) 14%, transparent);
+  }
+  .graph :global(.pinned .fn-name),
+  .graph :global(.pinned .rfn-name) {
+    font-weight: 600;
+    fill: var(--fg);
+  }
+  .graph :global(.fn.new .fn-hit) {
+    opacity: 1;
+    fill: color-mix(in srgb, var(--ask) 16%, transparent);
+  }
+  .graph :global(.pierce) {
+    fill: var(--code-bg);
+    stroke: var(--fg-faint);
+    stroke-width: 1.5;
+  }
+  .graph :global(.edge) {
+    fill: none;
+    stroke-linecap: round;
+    stroke-width: 2;
+    opacity: 0.5;
+    transition: opacity 0.12s ease;
+  }
+  .graph :global(.edge.app) {
+    stroke: var(--accent);
+  }
+  .graph :global(.edge.lib) {
+    stroke: var(--mark);
+  }
+  .graph :global(.edge.std) {
+    stroke: var(--fg-faint);
+  }
+  .graph :global(svg.focusing .edge) {
+    opacity: 0.07;
+  }
+  /* Lit lines flow, so a pinned path keeps saying which way the calls go while
+     you read the code it opened — the reach diagram's own trace. */
+  .graph :global(svg.focusing .edge.lit) {
+    opacity: 0.95;
+    stroke-dasharray: 7 9;
+    animation: qtrace var(--trace) linear infinite;
+  }
+  @keyframes qtrace {
+    to {
+      stroke-dashoffset: -32;
+    }
+  }
+  .graph :global(.head) {
+    opacity: 0;
+  }
+  .graph :global(svg.focusing .fn .fn-name) {
+    opacity: 0.35;
+  }
+  .graph :global(svg.focusing .fn.lit .fn-name) {
+    opacity: 1;
+  }
+  .graph :global(.mod-name) {
+    font: 600 12px var(--mono);
+  }
+  .graph :global(.mod-name.app) {
+    fill: var(--accent);
+  }
+  .graph :global(.mod-name.lib) {
+    fill: var(--mark);
+  }
+  .graph :global(.mod-name.std) {
+    fill: var(--fg-faint);
+  }
+  .graph :global(.mod-kind) {
+    font-size: 9px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    fill: var(--fg-faint);
+  }
+  .graph :global(.rfn-name) {
+    font: 11.5px var(--mono);
+    fill: var(--fg-dim);
+  }
+  .graph :global(.dot.app) {
+    fill: var(--accent);
+  }
+  .graph :global(.dot.lib) {
+    fill: var(--mark);
+  }
+  .graph :global(.dot.std) {
+    fill: var(--fg-faint);
+  }
+  .graph :global(svg.focusing .rfn-name) {
+    opacity: 0.3;
+  }
+  .graph :global(svg.focusing .rfn.lit .rfn-name) {
+    opacity: 1;
+    fill: var(--fg);
+  }
+  .graph :global(svg.focusing .dot) {
+    opacity: 0.18;
+  }
+  .graph :global(svg.focusing .rfn.lit .dot) {
+    opacity: 1;
+  }
+
+  /* Reduced motion: nothing travels or washes; the arrowheads carry direction. */
+  @media (prefers-reduced-motion: reduce) {
+    .graph :global(svg.focusing .edge.lit) {
+      animation: none;
+      stroke-dasharray: none;
+    }
+    .graph :global(svg.focusing .head.lit) {
+      opacity: 0.95;
+    }
+    .graph :global(.head.app) {
+      fill: var(--accent);
+    }
+    .graph :global(.head.lib) {
+      fill: var(--mark);
+    }
+    .graph :global(.head.std) {
+      fill: var(--fg-faint);
+    }
+    .row.new {
+      animation: none;
+      background: color-mix(in srgb, var(--ask) 12%, transparent);
+    }
+  }
+</style>

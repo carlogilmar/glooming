@@ -14,6 +14,8 @@
   import FilePalette from "$lib/components/FilePalette.svelte";
   import ExploreSections from "$lib/components/ExploreSections.svelte";
   import DiagramCanvas from "$lib/components/diagram/DiagramCanvas.svelte";
+  import ModelStatus from "$lib/components/ModelStatus.svelte";
+  import { model } from "$lib/stores/model.svelte";
   import KeyHint from "$lib/components/KeyHint.svelte";
   import { keyhint } from "$lib/stores/keyhint.svelte";
   import Sky from "$lib/components/Sky.svelte";
@@ -482,6 +484,8 @@
     try {
       [index, tree] = await Promise.all([ipc.projectIndex(p.path), ipc.projectFiles(p.path)]);
       liveBranch = await ipc.branchOf(p.path);
+      // Only what changed is re-parsed; queries rerun when it lands.
+      void model.refresh();
     } catch {
       /* a project folder that vanished is reported when you next act in it */
     }
@@ -629,6 +633,9 @@
       hubData = hub;
       liveBranch = branch;
       project = p;
+      // The whole project, parsed in the background for Gloom-lang. Nothing
+      // waits on it but the queries.
+      void model.open(p.path);
     } catch (e) {
       error = clean(e);
     }
@@ -649,6 +656,7 @@
   }
 
   async function leaveProject() {
+    model.close();
     await closeGloom();
     focus.clear();
     files = [];
@@ -1474,6 +1482,7 @@
 
           <span class="spacer"></span>
 
+          <ModelStatus />
           <span class="glabel {where.toLowerCase()}">{where}</span>
         </div>
       {/key}

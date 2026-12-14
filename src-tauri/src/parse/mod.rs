@@ -128,6 +128,54 @@ pub struct ModuleInfo {
     /// A behaviour this module implements that has a view of its own — the
     /// first of a family (`use Broadway`; GenServer, Oban, Phoenix next).
     pub behaviour: Option<Behaviour>,
+    /// Every call written in this module's functions — what Gloom-lang asks
+    /// about across the project. `deps` above is the reach diagram's narrower
+    /// view (aliased modules only); this is all of it.
+    ///
+    /// **Never sent to the frontend** (`skip`): the file outline is on the wire
+    /// for every file you open, and the calls are only read by the project
+    /// model, which lives in Rust beside the queries.
+    #[serde(skip)]
+    pub calls: Vec<Call>,
+    /// `use X` and `@behaviour X` — "what is built on this?"
+    #[serde(skip)]
+    pub uses: Vec<Use>,
+    /// Calls seen and impossible to follow statically: `apply/2,3`, and
+    /// `mod.fun()` on a variable. Counted so an answer can say so — a missing
+    /// caller must never read as proof that there is none.
+    #[serde(skip)]
+    pub unfollowed: u32,
+}
+
+/// One call in a function body, with the alias table applied.
+///
+/// `module` is the full name as resolved (`MyApp.Repo`, `Ecto.Changeset`,
+/// `:ets`); a local call carries the module's own name. `arity` already counts a
+/// piped first argument. A capture (`&Billing.charge/2`, `&format/1`) is a call
+/// for this purpose: it is how the function gets used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    /// The calling function's `name/arity` (top arity, as `FnInfo::signature`).
+    pub caller: String,
+    pub module: String,
+    pub fun: String,
+    pub arity: u8,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum UseHow {
+    #[serde(rename = "use")]
+    Use,
+    #[serde(rename = "@behaviour")]
+    Behaviour,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Use {
+    pub module: String,
+    pub line: u32,
+    pub how: UseHow,
 }
 
 // ---------------------------------------------------------- behaviour views ---

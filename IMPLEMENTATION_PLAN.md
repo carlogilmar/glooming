@@ -499,8 +499,15 @@ detail. The short version of the reasoning:
 
 `mockup/ask.html` is the contract — open it, it computes every answer from a
 dummy project with a few regexes standing in for tree-sitter. This section is the
-plan for building it for real, in the order it should be built. Nothing here is
-built yet.
+plan it was built from; `CLAUDE.md` (*Gloom-lang*) describes it as built.
+
+**Built (2026-12), Q0–Q8 in one pass.** Where the build departed from the plan:
+test files are left out of the model (an answer about the design, not the test
+suite); a capture (`&Mod.fun/2`, `&fun/1`) is followed as a use rather than
+counted as unfollowed; calls through `import` are not counted as unfollowed (a
+bare call cannot be told from a local one, and counting every `is_nil` would be
+noise); `run_query` reports `pending` while the project is being read, and the
+section reruns on the model's generation, so nobody presses ▶ twice.
 
 ### Why
 

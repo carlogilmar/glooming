@@ -60,7 +60,7 @@ These are deliberate, and pushing back on them needs a real argument:
 |---|---|
 | Editing source code | lgtm reads. Your editor edits. The left pane is read-only, permanently. |
 | Git diffs, PR fetching, branch checkout | Cut during design. You read committed files; lgtm just opens a path. |
-| Call graphs, "who calls this" across the project | The project index knows which module lives in which file, and nothing more. Each file is still parsed alone; your prose does the joining. A reverse-call index is the obvious next step and has not been argued for yet. |
+| A call-graph *view* of the whole project | "Who calls this" is a **question** now — Gloom-lang's `called_by()`, answered from a model of the whole project (see *Gloom-lang*) — and its answer is drawn as the reach diagram, around the thing you asked about. A picture of every call in the codebase is a hairball that answers nothing in particular; the question decides what is drawn. |
 | Groups you create and manage | A gloom has no file set to manage. The modules it covers are whatever its prose names — derived, never stored. |
 | Snapshots of the code | Cut on purpose when the project became the unit (see *The project is what you explore*). A knowledge base about live code decays, and the tool's job is to make that decay visible — struck-through references — rather than to freeze the code and drift silently away from what runs. |
 | Plain line references (`L25-29`) | They cannot follow code that moves and cannot say they broke. Lines are written *inside a function* instead: `Billing.charge/2:3-6`. |
@@ -235,8 +235,8 @@ mockup/workspace.html          THE CONTRACT for the project model: home, explori
                                (its sidebar-of-glooms and split pane were since replaced — see the Hub, Woop and Gloom)
 mockup/hub.html                the Hub: topics in columns, Recent, quick look (its modal state was cut)
 mockup/diagrams.html           diagram glooms: the canvas, nodes as references, notes, lines; choosing the type
-mockup/ask.html                Gloom-lang (planned, IMPLEMENTATION_PLAN.md §12): a query section in a gloom, answered
-                               from the whole project — list, tree, the reach diagram as a graph, claims
+mockup/ask.html                Gloom-lang: a query section in a gloom, answered from the whole project —
+                               list, tree, the reach diagram as a graph, claims (IMPLEMENTATION_PLAN.md §12)
 mockup/broadway.html           the Broadway Woop: how start_link wires it, and the lifecycle graph
 mockup/index.html              the original single-file contract — parser line numbers are pinned to it
 mockup/deps.html               the reach diagram's visual contract
@@ -281,14 +281,19 @@ src/
                                RefNode, NoteNode, GloomEdge, Picker
       Divider.svelte           the draggable split between code and the right pane, double-click reset
       Hub.svelte               the project's front page and ⌘K: topics, Recent, filter, quick look, delete
+      QueryCell.svelte         one Gloom-lang query in a gloom: editor, completion, ▶, the answer (list/tree/graph)
+      GloomLangGuide.svelte    the guide: eight recipes, a question beside the query that answers it
+      ModelStatus.svelte       the band's "Reading the project · 212 of 383 files" / "re-read 3 files"
     stores/
       theme.svelte.ts          ported from Alexandria; lgtm defaults to LIGHT
       focus.svelte.ts          which function is selected — shared by BOTH panes
       fontSize.svelte.ts       a remembered, clamped font size; one per pane
+      model.svelte.ts          the project model's state: reading, progress, the generation queries answer from
     explore.ts                 what the views show: surface rows, reach lines
     fileset.ts                 the index + loaded files: which module means what, how it is shown, the / vocabulary
     filetree.ts                the sidebar's file tree: rows, folding, mentioned files
-    markdownit.ts              markdown-it + references (no blocks)
+    markdownit.ts              markdown-it + references (no blocks); a ```query fence is a mount point
+    queryGraph.ts              a Gloom-lang answer drawn: list and tree rows, the reach diagram and its unrolled chain
     refs.ts                    references in prose, resolved by name across the project
     slash.ts                   when the `/` menu is still a live query
     select.ts                  one signature → every span worth highlighting
@@ -309,6 +314,9 @@ src-tauri/
     parse/kinds.rs             config scripts and test suites
     parse/broadway.rs          `use Broadway`: start_link's options and the handle_batch clauses
     index.rs                   the project index: module names → files, by line scan
+    model.rs                   the project model: every non-test Elixir file parsed, in memory, refreshed incrementally
+    query/mod.rs               Gloom-lang: the step table, names, kinds, running a query
+    query/complete.rs          the editor's every keystroke: token colours, completion at the caret
     git.rs                     .git/HEAD read + lazy blame (+ an unused log)
     db/{mod,models,docs}.rs    pool, serde shapes, gloom CRUD
     db/projects.rs             remembered folders and their gloom counts
@@ -317,6 +325,7 @@ src-tauri/
     commands/docs.rs           gloom CRUD, the new-gloom invitation, set_doc_kind, export_note (no UI yet)
     commands/hub.rs            the Hub's payload, topic CRUD, arrange
     commands/projects.rs       open a folder, walk every file in it, index its modules
+    commands/query.rs          model_build / model_refresh (events), run_query, analyze_query, gloom_lang
   migrations/0001…0003         history
   migrations/0004_glooms_in_a_project.sql   drops snapshots and file sets; glooms belong to a project
   migrations/0005_topics.sql   topics, and a gloom's topic and place
@@ -1664,6 +1673,99 @@ Wheel pans and a pinch zooms (`panOnScroll`, `zoomOnPinch`); double-click is the
 picker, not zoom. The attribution link is hidden: in a Tauri window it would
 navigate the app's own webview away.
 
+### Gloom-lang: ask your codebase
+
+`mockup/ask.html` is the contract and `IMPLEMENTATION_PLAN.md` §12 the reasoning;
+it is Glamorous Toolkit's argument for a reader. The Woop answers fixed
+questions about one file. A **query** lets the reader ask, across the whole
+project, and answers with code you can click:
+
+```
+MyApp.Billing.charge/2 |> called_by(depth: 3)
+Oban.Worker |> used_by()
+MyApp.Repo |> called_by() |> within(MyAppWeb) |> expect_none()
+functions() |> named("handle_*")
+```
+
+A thing, then steps, joined by Elixir's pipe. Eight steps — `called_by`,
+`calls`, `used_by`, `within`, `named`, `modules`, `functions`, `expect_none` —
+and every value has a **kind** (a function, a module, call sites, modules,
+functions, a verdict), so completion after `|>` offers only the steps that take
+what is flowing, and an error says which step did not fit and why. **The
+grammar, the step table and the resolver live in Rust** (`query/`) and nowhere
+else: the editor's colours, its completion, the `?` card and the answers all come
+from there. The mockup kept them in JS, and the card, the completion and the
+errors had to agree by hand.
+
+**`called_by`, not `callers`.** Beside `calls` the two differed by two letters
+and read as one thing. Each now reads as a sentence with its subject on the
+left, and `called_by` matches `used_by`. The English phrases (`callers of X`)
+came first and were cut: every combination was a phrase to invent, where a pipe
+composes.
+
+**The project model** (`model.rs`) is every Elixir file outside the tests,
+parsed, in memory, beside the index (which stays names only). Measured: 78,005
+lines in 0.34s on one core, so it is built in the background on open, split
+across cores, and **only queries wait** — the band says *Reading the project ·
+212 of 383 files* if it takes longer than ~300ms, and nothing if it does not.
+It is refreshed with the rest when the window regains focus, **incrementally**:
+every file is stat'ed and only what changed is re-parsed (*re-read 3 files*). A
+generation counter throws away a build that finishes after a newer one started.
+No disk cache, no re-parse button, no watcher yet — the index's own argument.
+Tests are left out: "who calls `charge/2`" answered with forty tests is an answer
+about the test suite.
+
+**The parser records every call** (`ModuleInfo.calls`, `#[serde(skip)]` — the
+outline on the wire does not grow): aliases resolved, full names, `__MODULE__`,
+local calls to the module's own functions, captures (`&Billing.charge/2` is a
+use), and the pipe's extra argument. `deps` stays the reach diagram's narrower
+view, aliased modules only, on purpose. `uses` holds `use X` and `@behaviour X`,
+because "what is built on this" is one question declared two ways. A call
+within a default-argument range is the function's identity, its top arity. A
+field (`user.name`) is not a call; `mod.run()` and `apply/3` are counted as
+**unfollowed**, and an answer says how many the project has — *a missing caller
+must never read as proof that there is none*. Calls through `import` are not
+counted at all (a bare `cast(…)` cannot be told from a local call — the reach
+diagram's rule).
+
+**In a gloom it is a ` ```query ` fence** — the question, never the answer — so a
+gloom is never out of date. `markdownit.ts` renders the fence as a `.gq` mount
+point carrying its source lines; DocPane mounts a `QueryCell` into each after
+every render and **moves** the live ones into the new mount points rather than
+remounting them (a sole `{@html}` owns its parent's children, so every render
+wipes them out of the DOM), matched by the query they hold — a pin or a
+half-typed query survives the note re-rendering around it. Running a query or
+switching its form rewrites exactly its fence's lines. **`+ Query`** follows the
+pointer down the note, under the block it is over (blocks carry `data-to`, their
+last source line), and one sits at the end.
+
+**The section**: ▶, an editor, `?`, `×`; under it one line — the count, `● live`
+or *edited — ▶ to run*, List / Graph. The editor is a textarea over a mirror (the
+`/` menu's trick): names as badges, steps in `--ask`, unknowns with an amber wavy
+underline. A query typed in it stops its keys from reaching the note, whose
+Enter and Space mean "select this". The repeated query in the strip (a chip per
+step, with counts) and a Table view were built and cut — the query is right
+above it, and the table said what the list says.
+
+**The answer.** A **list** is one row per result, what it is then where. A
+`depth:` answer is a **tree**, each function under the one it leads to — a flat
+list with *hop 2* tags lost exactly what a deep query is for. A **graph** is the
+**Woop's reach diagram, asked a question** (`queryGraph.ts`): boundaries with
+their functions inside, only the lines that pierce them, app / library / stdlib
+inks; `called_by()` is every caller reaching the one thing, `calls()` is the
+Woop's own picture of one function, and a `depth:` answer unrolls into one column
+per hop, calls always left to right. Hover traces; **a click pins**, and every
+path through the pinned function keeps flowing while you read the code it opened.
+
+**Reading mode walks the prose only.** Every query collapses to its one line
+while `▷ Gloom` runs. Walking into each answer was built in the mockup — a deep
+one in execution order — and cut: a query is clicked, not read, and walking it
+turned interactive data into a slideshow.
+
+**`?`** lists every step, lit where it fits the caret, and links to the
+**guide** — eight recipes, a question beside the query that answers it. A longer
+guide was written and cut: too much to read; the recipes were what got used.
+
 ### Seven keys, and `?` lists only them
 
 | Key | Does |
@@ -2349,9 +2451,12 @@ by subtracting their own height (`sizeLead`).
 
 ## Testing
 
-~100 Rust tests cover the parser (modules, configs, test suites), the project
-index and walk, the git parsing, and the DB layer (projects, glooms and their
-kinds, topics and arranging them). `tests/pipeline.rs` runs the whole
+~120 Rust tests cover the parser (modules, configs, test suites, every call and
+`use`), the project index and walk, the project model and Gloom-lang, the git
+parsing, and the DB layer (projects, glooms and their kinds, topics and
+arranging them). **Gloom-lang's answers are pinned to `tests/fixtures/shop/`**,
+the dummy project `mockup/ask.html` computes its answers from — `query/tests.rs`
+is IMPLEMENTATION_PLAN.md §12's table, row for row. `tests/pipeline.rs` runs the whole
 chain against `tests/fixtures/accounts.ex`, which is the exact file
 `mockup/index.html` draws — asserting the click-target line numbers
 `12, 20, 24, 30, 36`, the full body spans `12–17, 20–22, 24–26, 36–41`, and the

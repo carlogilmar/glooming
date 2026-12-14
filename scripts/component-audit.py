@@ -48,6 +48,17 @@ for root, _, files in os.walk("src"):
                     if passed and re.search(rf"\b{re.escape(comp)}\b", body):
                         used = True
                         break
+            # Svelte's `mount(Comp, …)` — DocPane mounts a QueryCell into each
+            # ```query fence of the note's rendered HTML, which no tag can reach.
+            # Counted only when the call is in a function something calls: a
+            # mount that never runs is the same unreachable feature.
+            if not used:
+                call = re.search(rf"\bmount\(\s*{re.escape(comp)}\s*,", text)
+                if call:
+                    fn = None
+                    for f in re.finditer(r"function\s+(\w+)\s*\(", text[: call.start()]):
+                        fn = f.group(1)
+                    used = fn is None or len(re.findall(rf"\b{fn}\b", text)) > 1
             if not used:
                 line = text[: m.start()].count("\n") + 1
                 findings.append((path, line, comp))

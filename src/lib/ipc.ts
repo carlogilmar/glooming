@@ -362,3 +362,134 @@ export const projectFiles = (path: string) => invoke<ProjectFile[]>("project_fil
 /** Every module in the project and where it lives. Derived on every call. */
 export const projectIndex = (path: string) =>
   invoke<IndexedModule[]>("project_index", { path });
+
+// ---- Gloom-lang (IMPLEMENTATION_PLAN.md §12) --------------------------------
+// The project model is built and queried in Rust; these are its shapes. See
+// `src-tauri/src/query/mod.rs`.
+
+export type QueryKind = "fnref" | "modref" | "sites" | "modules" | "functions" | "verdict";
+export type Ink = "app" | "lib" | "std";
+
+export interface QFnAt {
+  name: string;
+  arity: number;
+  line: number;
+  end: number;
+}
+
+export interface QSite {
+  kind: "site";
+  module: string;
+  path: string;
+  rel: string;
+  /** The line of the call. */
+  line: number;
+  /** The function the call is written in. */
+  caller: QFnAt | null;
+  target: {
+    module: string;
+    fun: string;
+    arity: number;
+    inProject: boolean;
+    ink: Ink;
+    /** Where the called function is, when the project defines it. */
+    path: string | null;
+    line: number | null;
+    end: number | null;
+  };
+  /** From `calls()`: the interesting end is the target. */
+  out: boolean;
+  hop: number;
+}
+
+export interface QModule {
+  kind: "module";
+  module: string;
+  path: string;
+  rel: string;
+  line: number;
+  how: "use" | "@behaviour" | null;
+  count: number | null;
+}
+
+export interface QFn {
+  kind: "fn";
+  module: string;
+  path: string;
+  rel: string;
+  name: string;
+  arity: number;
+  line: number;
+  end: number;
+  private: boolean;
+}
+
+export type QItem = QSite | QModule | QFn;
+
+export interface QOrigin {
+  module: string;
+  fun: string | null;
+  arity: number | null;
+  inProject: boolean;
+  ink: Ink;
+  path: string | null;
+  line: number | null;
+  end: number | null;
+}
+
+export interface Answer {
+  status: "ok" | "error" | "pending";
+  kind: QueryKind | null;
+  items: QItem[];
+  holds: boolean | null;
+  depth: number;
+  origin: QOrigin | null;
+  labels: Record<string, string>;
+  unfollowed: number;
+  partial: number;
+  skipped: number;
+  error: { message: string; start: number; end: number } | null;
+  generation: number;
+}
+
+export interface QToken {
+  start: number;
+  end: number;
+  kind: "pipe" | "str" | "ref" | "step";
+  bad: boolean;
+}
+
+export interface QOption {
+  head: string;
+  label: string;
+  insert: string;
+  hint: string;
+  ty: string | null;
+  reopen: boolean;
+  back: number;
+}
+
+export interface Analysis {
+  tokens: QToken[];
+  start: number;
+  options: QOption[];
+  kind: QueryKind | null;
+}
+
+export interface StepDoc {
+  name: string;
+  takes: string[];
+  gives: string;
+  doc: string;
+  ex: string;
+  arg: string | null;
+  optional: boolean;
+  source: boolean;
+}
+
+export const modelBuild = (path: string) => invoke<number>("model_build", { path });
+export const modelRefresh = (path: string) => invoke<number>("model_refresh", { path });
+export const runQuery = (path: string, text: string) => invoke<Answer>("run_query", { path, text });
+export const analyzeQuery = (path: string, text: string, cursor: number) =>
+  invoke<Analysis>("analyze_query", { path, text, cursor });
+export const gloomLang = () => invoke<StepDoc[]>("gloom_lang");
