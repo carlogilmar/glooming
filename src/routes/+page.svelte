@@ -2348,9 +2348,12 @@
     font-size: 15px;
   }
 
+  /* `min-width: 0`, or the split is as wide as its widest content and a
+     narrowed window pushes the right pane off its edge instead of shrinking it. */
   .split {
     flex: 1;
     display: flex;
+    min-width: 0;
     min-height: 0;
   }
   .pane {

@@ -80,6 +80,19 @@ export interface Row {
 const fileOf = (rel: string) => rel.slice(rel.lastIndexOf("/") + 1);
 
 /**
+ * A diagram drawn at its own size — one unit a pixel — so its names are the
+ * size of the list's and never shrink with the pane. Fitting a fixed 760-wide
+ * viewBox to the pane is what made a four-hop chain unreadable: five columns of
+ * 106px boxes, every name clipped, and the whole picture scaled down on top. A
+ * wide one scrolls sideways in its own box instead (`.graph`).
+ */
+const natural = (W: number, H: number, body: string) =>
+  `<svg class="reach" viewBox="0 0 ${W} ${H}" style="width:${W}px;height:${H}px;max-width:none;max-height:none;margin:4px auto 2px">${body}</svg>`;
+
+/** Mono text's width at the graph's sizes: 12.5px names, 11px tracked capitals. */
+const NAME_W = 7.6, CAPS_W = 7.6, MARK_W = 7.2;
+
+/**
  * One row per result: what it is, then where — both short. A module shows as
  * its shortest unique name (the chip's rule), the place as file and line; the
  * full name and the full path are the row's tooltip. In full,
@@ -403,8 +416,18 @@ export function chainSvg(
     edges.push({ from: caller.id, to: callee.id, ink: it.target.ink });
   }
   const ncols = Math.max(...[...nodes.values()].map((n) => n.col)) + 1;
-  const W = 760, colW = W / ncols, BW = Math.min(230, colW - 46), ROWH = 26, LABEL = 20, GAP = 14;
-  const xOf = (c: number) => (out ? c : ncols - 1 - c) * colW + (colW - BW) / 2;
+  // Every column as wide as the longest name it has to hold — a function with
+  // its mark or line on the right, or a module's label above its boundary.
+  const need = Math.max(
+    ...[...nodes.values()].map((n) => {
+      const m = marks?.get(n.id);
+      return n.label.length * NAME_W + 30 + (m ? m.word.length * MARK_W + 18 : n.line != null ? 40 : 0);
+    }),
+    ...[...nodes.values()].map((n) => L(labels, n.module).length * CAPS_W + 18),
+  );
+  const BW = Math.round(Math.min(360, Math.max(170, need))), ROWH = 26, LABEL = 20, GAP = 14, COLGAP = 64, PAD = 8;
+  const W = PAD * 2 + ncols * BW + (ncols - 1) * COLGAP;
+  const xOf = (c: number) => PAD + (out ? c : ncols - 1 - c) * (BW + COLGAP);
   type G = { module: string; rows: N[]; ink: Ink; y: number; h: number; bary: number };
   const cols: G[][] = Array.from({ length: ncols }, () => []);
   for (const n of nodes.values()) {
@@ -458,17 +481,17 @@ export function chainSvg(
       const x = xOf(c);
       parts.push(
         `<rect class="bound${g.ink === "app" ? "" : " ext"}" x="${x}" y="${g.y}" width="${BW}" height="${g.h}" rx="9"/>`,
-        `<text class="bound-label ${g.ink}" x="${x + 10}" y="${g.y - 7}"><title>${esc(g.module)}</title>${esc(fit(L(labels, g.module), BW - 14, 8.4))}</text>`,
+        `<text class="bound-label ${g.ink}" x="${x + 10}" y="${g.y - 7}"><title>${esc(g.module)}</title>${esc(fit(L(labels, g.module), BW - 14, CAPS_W))}</text>`,
       );
       for (const r of g.rows) {
         const y = yOf.get(r.id) ?? 0;
         parts.push(
           `<g class="fn${r.isNew ? " new" : ""}${marks?.get(r.id) ? " " + marks.get(r.id)!.verdict : ""}" data-node="${esc(r.id)}" data-mod="${esc(r.module)}" data-f="${esc(r.label)}" role="button" tabindex="0">`,
           `<rect class="fn-hit" x="${x + 5}" y="${y - 12}" width="${BW - 10}" height="24" rx="5"/>`,
-          `<text class="fn-name" x="${x + 13}" y="${y + 4}"><title>${esc(r.label)}</title>${esc(fit(r.label, BW - (r.line != null && BW >= 150 ? 48 : 22), 7.6))}</text>`,
+          `<text class="fn-name" x="${x + 13}" y="${y + 4}"><title>${esc(r.module)}.${esc(r.label)}</title>${esc(fit(r.label, BW - 22 - (marks?.get(r.id) ? marks.get(r.id)!.word.length * MARK_W + 18 : r.line != null ? 40 : 0), NAME_W))}</text>`,
           marks?.get(r.id)
             ? `<text class="fn-mark ${marks.get(r.id)!.verdict}" x="${x + BW - 12}" y="${y + 4}" text-anchor="end">${esc(marks.get(r.id)!.word)}</text>`
-            : r.line != null && BW >= 150 ? `<text class="fn-line" x="${x + BW - 12}" y="${y + 4}" text-anchor="end">${r.line}</text>` : "",
+            : r.line != null ? `<text class="fn-line" x="${x + BW - 12}" y="${y + 4}" text-anchor="end">${r.line}</text>` : "",
           `</g>`,
         );
         if (edges.some((e) => e.to === r.id)) parts.push(`<circle class="pierce" cx="${x}" cy="${y}" r="3.5"/>`);
@@ -476,7 +499,7 @@ export function chainSvg(
       }
     }
   });
-  return `<svg class="reach" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${parts.join("")}</svg>`;
+  return natural(W, H, parts.join(""));
 }
 
 /** Every edge on a path through `id` — what leads to it and where it goes. */
@@ -581,33 +604,120 @@ export function stepsSvg(items: QItem[], labels: Labels): string {
 
 // ---- a cycle --------------------------------------------------------------------
 
-/** One loop of modules, round a ring, each link's call on its line. */
-export function cycleSvg(c: QCycle, labels: Labels): string {
+/** The calls making each link of a loop: link `i` runs from module `i` to the next. */
+export function cycleLinks(c: QCycle): { from: string; to: string; calls: { site: QCycle["calls"][number]; at: number }[] }[] {
+  return c.modules.map((from, i) => {
+    const to = c.modules[(i + 1) % c.modules.length];
+    return {
+      from,
+      to,
+      calls: c.calls.map((site, at) => ({ site, at })).filter(({ site }) => site.module === from && site.target.module === to),
+    };
+  });
+}
+
+/**
+ * One loop of modules, drawn as the Woop draws reach: each module a boundary
+ * with the loop's functions inside it, and one arrow per call, from the
+ * function making it to the function it calls. The modules stand left to right
+ * in the loop's order and each link crosses the gap to the next; the link that
+ * closes the loop is drawn in its own colour (`back`), arrows pointing left.
+ * With two modules it crosses the same gap the other way — calls going both
+ * ways between two boxes is what a loop of two *is*. With more, it cannot
+ * cross the boxes between, so it runs back underneath them (with two, that
+ * detour read as decoration and hid the point).
+ *
+ * It was module boxes with the call written on the arrow, and the arrow read as
+ * "this module uses that one": that it joined two *functions* was only clear
+ * zoomed in, and only for the first call of a link.
+ *
+ * A function opens its code (`data-fnat="item:call:c|t"` — the caller or the
+ * callee of that call); an arrow opens the line of its call (`data-cyc`).
+ * `at` is the cycle's index among the answer's items.
+ */
+export function cycleSvg(c: QCycle, labels: Labels, at = 0): string {
   const n = c.modules.length;
-  const W = 760, H = Math.max(220, 120 + n * 20), cx = W / 2, cy = H / 2, rx = 230, ry = H / 2 - 40, bw = 180, bh = 30;
-  const pos = c.modules.map((_, i) => {
-    const a = -Math.PI / 2 + (i / n) * Math.PI * 2;
-    return { x: cx + Math.cos(a) * rx, y: cy + Math.sin(a) * ry };
+  type R = { id: string; label: string; line: number; ref: string };
+  const rows = c.modules.map(() => new Map<string, R>());
+  const col = new Map(c.modules.map((m, i) => [m, i]));
+  c.calls.forEach((s, j) => {
+    const a = col.get(s.module), b = col.get(s.target.module);
+    if (a == null || b == null) return;
+    if (s.caller) {
+      const id = fnId(s.module, s.caller.name, s.caller.arity);
+      if (!rows[a].has(id)) rows[a].set(id, { id, label: `${s.caller.name}/${s.caller.arity}`, line: s.caller.line, ref: `${at}:${j}:c` });
+    }
+    const id = fnId(s.target.module, s.target.fun, s.target.arity);
+    if (!rows[b].has(id)) rows[b].set(id, { id, label: `${s.target.fun}/${s.target.arity}`, line: s.target.line ?? 0, ref: `${at}:${j}:t` });
   });
-  const parts = [
-    `<defs><marker id="cyc-arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path class="head-cyc" d="M0 0 L8 4 L0 8z"/></marker></defs>`,
-  ];
-  c.modules.forEach((m, i) => {
-    const a = pos[i], b = pos[(i + 1) % n];
-    const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1, ux = dx / len, uy = dy / len;
-    const t = Math.min(Math.abs(bw / 2 / (ux || 1e-6)), Math.abs(bh / 2 / (uy || 1e-6))) + 4;
-    const x1 = a.x + ux * t, y1 = a.y + uy * t, x2 = b.x - ux * t, y2 = b.y - uy * t;
-    const mx = (x1 + x2) / 2 - uy * 30, my = (y1 + y2) / 2 + ux * 30;
-    const call = c.calls[i];
-    parts.push(`<path class="edge cyc lit" data-from="${esc(m)}" data-to="${esc(c.modules[(i + 1) % n])}" marker-end="url(#cyc-arr)" d="M${x1},${y1} Q${mx},${my} ${x2},${y2}"/>`);
-    if (call) parts.push(`<text class="edge-label" x="${mx}" y="${my}" text-anchor="middle">${esc(call.target.fun)}/${call.target.arity}</text>`);
+  const cols = rows.map((m) => [...m.values()].sort((x, y) => x.line - y.line));
+  const need = Math.max(
+    ...cols.flat().map((r) => r.label.length * NAME_W + 30 + 40),
+    ...c.modules.map((m) => L(labels, m).length * CAPS_W + 18),
+  );
+  const BW = Math.round(Math.min(360, Math.max(170, need))), ROWH = 26, GAP = 96, PADX = 56, TOP = 30;
+  const xOf = (i: number) => PADX + i * (BW + GAP);
+  const yOf = new Map<string, number>();
+  const heights = cols.map((rs) => rs.length * ROWH + 10);
+  const tallest = Math.max(...heights);
+  cols.forEach((rs, i) => {
+    // Each boundary centred on the tallest, so a link between a short one and a
+    // tall one does not have to climb.
+    const top = TOP + (tallest - heights[i]) / 2;
+    rs.forEach((r, k) => yOf.set(r.id, top + 5 + k * ROWH + ROWH / 2));
   });
-  c.modules.forEach((m, i) => {
-    const p = pos[i];
+  const closing = n > 2 ? c.calls.filter((s) => s.module === c.modules[n - 1] && s.target.module === c.modules[0]).length : 0;
+  const lane0 = TOP + tallest + 26;
+  const W = PADX * 2 + n * BW + (n - 1) * GAP, H = closing ? lane0 + (closing - 1) * 9 + 18 : TOP + tallest + 14;
+  const marker = (id: string, cls: string) =>
+    `<marker id="${id}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path class="${cls}" d="M0 0 L8 4 L0 8z"/></marker>`;
+  const parts: string[] = [`<defs>${marker(`cyc-arr-${at}`, "head-cyc")}${marker(`cyc-back-${at}`, "head-cyc back")}</defs>`];
+  let k = 0;
+  c.calls.forEach((s, j) => {
+    const a = col.get(s.module), b = col.get(s.target.module);
+    if (a == null || b == null || !s.caller) return;
+    const from = fnId(s.module, s.caller.name, s.caller.arity), to = fnId(s.target.module, s.target.fun, s.target.arity);
+    const y1 = yOf.get(from) ?? 0, y2 = yOf.get(to) ?? 0;
+    const x1 = xOf(a) + BW, x2 = xOf(b);
+    const back = b !== a + 1;
+    let d: string;
+    if (!back) {
+      const cc = (x2 - x1) * 0.5;
+      d = `M${x1},${y1} C${x1 + cc},${y1} ${x2 - cc},${y2} ${x2 - 3},${y2}`;
+    } else if (n === 2) {
+      // Straight back across the gap: from the caller's left edge to the
+      // callee's right edge.
+      const xa = xOf(a), xb = xOf(b) + BW, cc = (xa - xb) * 0.5;
+      d = `M${xa},${y1} C${xa - cc},${y1} ${xb + cc},${y2} ${xb + 3},${y2}`;
+    } else {
+      // Back to the start: out to the right, under every boundary, and in from
+      // the left — each call of this link on a lane of its own.
+      const yl = lane0 + k++ * 9;
+      d = `M${x1},${y1} C${x1 + 40},${y1} ${x1 + 40},${yl} ${x1 + 10},${yl} L${x2 - 10},${yl} C${x2 - 40},${yl} ${x2 - 40},${y2} ${x2 - 3},${y2}`;
+    }
+    const title = `${s.module}.${s.caller.name}/${s.caller.arity} → ${s.target.module}.${s.target.fun}/${s.target.arity} — the call at ${s.rel}:${s.line}`;
     parts.push(
-      `<g class="fn" data-node="${esc(m)}" data-mod="${esc(m)}" data-f="" role="button" tabindex="0"><rect class="bound" x="${p.x - bw / 2}" y="${p.y - bh / 2}" width="${bw}" height="${bh}" rx="8"/>`,
-      `<text class="fn-name" x="${p.x}" y="${p.y + 4}" text-anchor="middle"><title>${esc(m)}</title>${esc(fit(L(labels, m), bw - 20, 7.6))}</text></g>`,
+      `<path class="edge cyc${back ? " back" : ""}" data-from="${esc(from)}" data-to="${esc(to)}" marker-end="url(#cyc-${back ? "back" : "arr"}-${at})" d="${d}"/>`,
+      `<path class="edge-hit" data-cyc="${at}:${j}" d="${d}"><title>${esc(title)}</title></path>`,
     );
   });
-  return `<svg class="reach" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${parts.join("")}</svg>`;
+  cols.forEach((rs, i) => {
+    const x = xOf(i), m = c.modules[i];
+    const top = TOP + (tallest - heights[i]) / 2;
+    parts.push(
+      `<rect class="bound" x="${x}" y="${top}" width="${BW}" height="${heights[i]}" rx="9"/>`,
+      `<text class="bound-label app" x="${x + 10}" y="${top - 7}"><title>${esc(m)}</title>${esc(fit(L(labels, m), BW - 14, CAPS_W))}</text>`,
+    );
+    for (const r of rs) {
+      const y = yOf.get(r.id) ?? 0;
+      parts.push(
+        `<g class="fn" data-node="${esc(r.id)}" data-fnat="${r.ref}" role="button" tabindex="0">`,
+        `<rect class="fn-hit" x="${x + 5}" y="${y - 12}" width="${BW - 10}" height="24" rx="5"/>`,
+        `<text class="fn-name" x="${x + 13}" y="${y + 4}"><title>${esc(r.id)} — open it</title>${esc(fit(r.label, BW - 62, NAME_W))}</text>`,
+        r.line ? `<text class="fn-line" x="${x + BW - 12}" y="${y + 4}" text-anchor="end">${r.line}</text>` : "",
+        `</g>`,
+      );
+    }
+  });
+  return natural(W, H, parts.join("")).replace('<svg class="reach"', '<svg class="reach ring"');
 }

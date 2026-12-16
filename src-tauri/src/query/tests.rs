@@ -405,6 +405,8 @@ fn modules_that_call_each_other_in_a_loop() {
     let a = run(&looped, "MyApp |> cycles()");
     let Item::Cycle(c) = &a.items[0] else { unreachable!() };
     assert_eq!(c.calls.iter().map(|s| format!("{}.{}", s.target.module, s.target.fun)).collect::<Vec<_>>(), vec!["MyApp.Gateway.capture", "MyApp.Billing.explain"]);
+    // Every call making a link, each with the line to open.
+    assert!(c.calls.iter().all(|s| s.line > 0 && s.caller.is_some()));
 }
 
 #[test]
@@ -448,16 +450,18 @@ fn what_a_flow_records_and_where_it_is_blind() {
         steps,
         vec![
             "visible RenewalCron.perform/1 [trace \"subscriptions.renew\"]",
-            "visible Scheduler.renew_due/1 [log·info \"renewing #{length(subscriptions)} subscriptions\"] outside: MyApp.Repo.all",
+            // A helper that only records is the caller's signal, not a step;
+            // MapSet is the standard library, not outside the app.
+            "visible Scheduler.renew_due/1 [log·info \"renewing #{length(subscriptions)} subscriptions\"; metric Metrics.renewals] outside: MyApp.Repo.all",
             "blind Scheduler.due_query/1 [] outside: Ecto.Query.where",
             "quiet Renewal.renew/1 []",
             "quiet Plan.next_invoice/1 []",
-            "visible Billing.charge/2 [metric [:my_app, :billing, :charge]]",
+            // explain/1 only logs, so its log is charge's — by its message.
+            "visible Billing.charge/2 [metric [:my_app, :billing, :charge]; log·error \"charge failed: #{inspect(reason)}\"]",
             "quiet Billing.to_cents/1 []",
             // decode/1 is a fifth hop: past depth 4.
             "blind Gateway.capture/2 [] outside: Req.post",
             "blind Billing.mark_paid/2 [] outside: MyApp.Repo.update",
-            "visible Billing.explain/1 [log·error \"charge failed: #{inspect(reason)}\"]",
         ]
     );
 }

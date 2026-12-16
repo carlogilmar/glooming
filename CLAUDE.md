@@ -1871,6 +1871,42 @@ step can answer, before any composing:
   (`MyApp.Repo.all/1`) — and **quiet** when it only hands work on. Metric
   definitions (`Telemetry.Metrics`) are not read yet, so "sent but nobody reads
   it" is not said.
+- **A helper that only records is its caller's signal, not a step**
+  (`records_only`): every call it makes is a signal, the standard library or
+  another such helper — `Analytics.message_count/1` → `execute/4` →
+  `:telemetry.execute`. Read as steps, every pipeline stage showed *quiet* beside
+  a metric it was in fact sending. A metric is named by the helper
+  (`Analytics.message_count`), a log by its message.
+- **The list is the flow's tree** — indented under the step that calls it, the
+  module said only where it changes — and shows **what records or is blind, and
+  the way to it**; the quiet steps that lead nowhere are one click away (*Show
+  all*). The graph draws the same set. IC's `handle_message/3` at depth 4 is 71
+  steps, 22 of them shown.
+- **A cycle carries every call making each link**, not the first: a loop is
+  broken by removing all of one link's calls, so the count is the finding. The
+  list is link by link, each call opening its line. The graph is the reach
+  diagram's language: each module a boundary holding the loop's functions, one
+  arrow per call from caller to callee, the modules left to right in loop order
+  and the closing link run back underneath. A function opens its code, an arrow
+  its call; hover lights only that function's arrows, since in a loop every path
+  leads everywhere. (Module boxes with the call on the arrow came first, and read
+  as "this module uses that one".) Cycle calls are **bare sites** — no `kind` —
+  and open with `openSite`; opened as items they read as functions and showed
+  `Module.undefined/undefined`.
+- **A selection inside a selection** (`focus.within`): a call opened from an
+  answer selects its line with the calling function as `related`, and then the
+  function is painted as the selection and the line in `--read` gold inside it
+  (`around` / `inner` in `CodePane`) — two tints of the accent lost the line.
+- **The graphs are drawn at their own size** (`natural` in `queryGraph.ts`),
+  columns as wide as their longest name; they open fitted to their box and zoom
+  from there, scrolling sideways past it. A
+  fixed 760-wide viewBox fitted to the pane made a four-hop chain five columns of
+  clipped names, scaled down on top. Zoom (− % + *Fit*, pinch or ⌘-scroll) sizes the
+  drawn svg directly — re-rendering would drop its hover and pin classes. Zoom
+  alone did not make a big answer readable, so **⤢ Open** lays the graph over
+  the window (94vw × 90vh, a portal on `<body>`, fitted to start, scrolling both
+  ways); clicking a function there opens its code and closes it, leaving the
+  path pinned in the note's graph.
 - The fixture grew to answer them: tests in `shop/test/`, and overlays
   `shop_cycle/`, `shop_behaviour/`, `shop_signals/` (`shop_with(&[…])`).
 
@@ -2562,6 +2598,14 @@ subtracts the lead's height instead.
 dropped onto it and takes the drag events first, so `draggable` rows did nothing.
 Drag with pointer events (the Hub does) — or set `dragDropEnabled: false` on the
 window, which would cost dropping files onto the app.
+
+**A line nothing draws: change `color`.** The cycle graph showed a 1px
+near-black rectangle round its drawing that no shape, border, outline or focus
+ring accounted for — and that WebKit outside the app did not draw. Turning the
+svg's `color` green turned the line green: WebKit was painting something in the
+current colour. Query graphs set `color: transparent` on their svg, since every
+shape in them sets its own. When a stray line survives every other test, recolour
+`color` before anything else.
 
 **Measure without collapsing.** Setting a spacer to `0px` to read the layout under
 it shrinks the document, the browser clamps `scrollTop` to the shorter page, and

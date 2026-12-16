@@ -448,8 +448,13 @@ export interface QTest {
 export interface QCycle {
   kind: "cycle";
   modules: string[];
-  /** One call per link of the loop, in order. */
-  calls: QSite[];
+  /**
+   * Every call making each link, link by link. Bare call sites: Rust nests its
+   * `Site` here untagged, so there is no `kind` — open them with `openSite`,
+   * never as an item (an item without `kind: "site"` reads as a function, and
+   * opened `Module.undefined/undefined`).
+   */
+  calls: Omit<QSite, "kind">[];
 }
 
 export interface QSignal {

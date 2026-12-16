@@ -614,12 +614,15 @@ fn last_segment(module: &str) -> &str {
 }
 
 /// Elixir's own standard library — the part nobody needs pointed out.
-const STDLIB: [&str; 46] = [
-    "Kernel", "String", "Enum", "Map", "List", "Keyword", "Tuple", "Atom", "Integer", "Float",
-    "Range", "Stream", "Task", "Agent", "GenServer", "Supervisor", "DynamicSupervisor", "Registry",
-    "Process", "Node", "Port", "Agent", "File", "IO", "Path", "System", "Code", "Module", "Macro",
+// `MapSet` was missing, and `signals()` called every step that builds a set
+// *blind* — as though it had left the app.
+const STDLIB: &[&str] = &[
+    "Kernel", "String", "Enum", "Map", "MapSet", "List", "Keyword", "Tuple", "Atom", "Integer", "Float",
+    "Range", "Stream", "Task", "Agent", "GenServer", "Supervisor", "DynamicSupervisor", "PartitionSupervisor",
+    "Registry", "Process", "Node", "Port", "File", "IO", "Path", "System", "Code", "Module", "Macro",
     "Regex", "Date", "Time", "DateTime", "NaiveDateTime", "Calendar", "URI", "Base", "Bitwise",
     "Access", "Application", "Config", "Exception", "Logger", "Protocol", "Record", "Version",
+    "Function", "Inspect", "Enumerable", "Collectable", "StringIO", "OptionParser", "Duration",
 ];
 
 fn classify(module: &str, current: &str) -> DepKind {

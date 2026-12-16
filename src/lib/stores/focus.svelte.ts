@@ -104,6 +104,26 @@ class FocusStore {
     return !this.contains(n) && inside(this.related, n);
   }
 
+  /**
+   * A selection inside a selection: the lines chosen (a call, opened from a
+   * query) all sit inside a `related` span (the function making it). Then the
+   * function reads as the selection and the lines as a mark within it — two
+   * tints of one colour read as one thing, not as "this line, in here".
+   */
+  get within(): boolean {
+    return this.ranges.length > 0 && this.ranges.every((r) => this.related.some((s) => r.start >= s.start && r.end <= s.end));
+  }
+
+  /** A line of the enclosing function, around the lines chosen inside it. */
+  isAround(n: number): boolean {
+    return this.within && this.isRelated(n);
+  }
+
+  /** One of the lines chosen inside the enclosing function. */
+  isInner(n: number): boolean {
+    return this.within && this.contains(n);
+  }
+
   isSpec(n: number): boolean {
     return !!this.spec && n >= this.spec.start && n <= this.spec.end;
   }

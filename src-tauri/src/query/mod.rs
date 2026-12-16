@@ -370,7 +370,8 @@ pub struct TestItem {
 pub struct CycleItem {
     /// The loop in order; the first is repeated at the end only in the reading.
     pub modules: Vec<String>,
-    /// One call for each link of the loop, in the same order.
+    /// Every call making each link of the loop, link by link in the loop's
+    /// order, in source order within a link.
     pub calls: Vec<Site>,
 }
 
@@ -382,6 +383,7 @@ pub struct Signal {
     /// A log's level.
     pub level: Option<String>,
     /// What it says: the event's name, the message, the span's name — as written.
+    /// Through a helper that exists to record it, the helper's name.
     pub text: String,
     pub line: u32,
 }
@@ -1003,7 +1005,9 @@ fn cycles(m: &ProjectModel, names: &[String]) -> Vec<Item> {
     let idx: HashMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
     let n = names.len();
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut link: HashMap<(usize, usize), Site> = HashMap::new();
+    // Every call making each link, not only the first: the loop is broken by
+    // removing all of one link's calls, so how many there are is the finding.
+    let mut link: HashMap<(usize, usize), Vec<Site>> = HashMap::new();
     for (a, name) in names.iter().enumerate() {
         let Some((f, module)) = m.module(name) else { continue };
         for c in &module.calls {
@@ -1011,10 +1015,11 @@ fn cycles(m: &ProjectModel, names: &[String]) -> Vec<Item> {
             if a == b {
                 continue;
             }
-            if let std::collections::hash_map::Entry::Vacant(e) = link.entry((a, b)) {
-                e.insert(site(m, f, module, c, true, 1));
+            let calls = link.entry((a, b)).or_default();
+            if calls.is_empty() {
                 adj[a].push(b);
             }
+            calls.push(site(m, f, module, c, true, 1));
         }
     }
     // Tarjan, iterative enough for a project's modules.
@@ -1086,7 +1091,11 @@ fn cycles(m: &ProjectModel, names: &[String]) -> Vec<Item> {
             path.push(start);
         }
         path.reverse();
-        let calls = path.iter().enumerate().filter_map(|(i, &a)| link.get(&(a, path[(i + 1) % path.len()])).cloned()).collect();
+        let calls = path
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &a)| link.get(&(a, path[(i + 1) % path.len()])).cloned().unwrap_or_default())
+            .collect();
         out.push(Item::Cycle(CycleItem { modules: path.iter().map(|&v| names[v].clone()).collect(), calls }));
     }
     out.sort_by(|a, b| a.module().cmp(b.module()));
@@ -1110,14 +1119,64 @@ fn signal_of(c: &crate::parse::Call) -> Option<Signal> {
     }
 }
 
+type Recorded = Option<(&'static str, Option<String>, String)>;
+
+/// A function that exists to record something, and does nothing else: every
+/// call it makes is a signal, the standard library, or another such function —
+/// `Analytics.message_count/1` → `execute/4` → `:telemetry.execute`. Its caller
+/// is the one recording; read as a step of its own, the caller showed as
+/// *quiet* beside a metric it is in fact sending. What it records, or `None`.
+fn records_only(m: &ProjectModel, module: &str, f: &FnLite, depth: u8, memo: &mut HashMap<String, Recorded>) -> Recorded {
+    let id = fid(module, &f.name, f.arity);
+    if let Some(r) = memo.get(&id) {
+        return r.clone();
+    }
+    // Not yet known reads as "no" — a loop of helpers is not a wrapper.
+    memo.insert(id.clone(), None);
+    let (_, mi) = m.module(module)?;
+    let sig = format!("{}/{}", f.name, f.arity);
+    let mut found: Recorded = None;
+    for c in mi.calls.iter().filter(|c| c.caller == sig) {
+        if let Some(s) = signal_of(c) {
+            found = found.or(Some((s.kind, s.level, s.text)));
+            continue;
+        }
+        if elixir::is_stdlib(&c.module) || c.module.starts_with(':') {
+            continue;
+        }
+        let ar = m.canonical_arity(&c.module, &c.fun, c.arity);
+        let inner = match m.fns.get(&c.module).and_then(|fs| fs.iter().find(|x| x.name == c.fun && x.arity == ar)) {
+            Some(callee) if depth > 0 => records_only(m, &c.module, callee, depth - 1, memo),
+            _ => None,
+        };
+        match inner {
+            Some(r) => found = found.or(Some(r)),
+            None => return None,
+        }
+    }
+    memo.insert(id, found.clone());
+    found
+}
+
 /// Walk a flow from where it starts, in the order the code calls, and say for
 /// each step what it records — and, for one that records nothing, whether it
 /// calls outside the app, which is where production is blind.
 fn signals(m: &ProjectModel, starts: &[(String, FnLite)], depth: u8) -> Vec<Item> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut memo = HashMap::new();
     #[allow(clippy::too_many_arguments)]
-    fn visit(m: &ProjectModel, module: &str, f: &FnLite, hop: u8, parent: Option<String>, depth: u8, seen: &mut HashSet<String>, out: &mut Vec<Item>) {
+    fn visit(
+        m: &ProjectModel,
+        module: &str,
+        f: &FnLite,
+        hop: u8,
+        parent: Option<String>,
+        depth: u8,
+        seen: &mut HashSet<String>,
+        memo: &mut HashMap<String, Recorded>,
+        out: &mut Vec<Item>,
+    ) {
         let id = fid(module, &f.name, f.arity);
         if !seen.insert(id.clone()) {
             return;
@@ -1136,6 +1195,15 @@ fn signals(m: &ProjectModel, starts: &[(String, FnLite)], depth: u8) -> Vec<Item
             }
             let ar = m.canonical_arity(&c.module, &c.fun, c.arity);
             if let Some(callee) = m.fns.get(&c.module).and_then(|fs| fs.iter().find(|x| x.name == c.fun && x.arity == ar)) {
+                if let Some((kind, level, text)) = records_only(m, &c.module, callee, 3, memo) {
+                    // A log is read by its message, which is what you grep
+                    // production for; a metric by the helper's name, since its
+                    // event is usually assembled from the helper's arguments.
+                    let short = c.module.rsplit('.').next().unwrap_or(&c.module);
+                    let text = if kind == "log" { text } else { format!("{short}.{}", c.fun) };
+                    said.push(Signal { kind, level, text, line: c.line });
+                    continue;
+                }
                 let itself = c.module == module && callee.name == f.name && callee.arity == f.arity;
                 let queued = next.iter().any(|(md, x)| *md == c.module && x.name == callee.name && x.arity == callee.arity);
                 if !itself && !queued {
@@ -1167,12 +1235,12 @@ fn signals(m: &ProjectModel, starts: &[(String, FnLite)], depth: u8) -> Vec<Item
         }));
         if hop < depth {
             for (md, callee) in next {
-                visit(m, &md, &callee, hop + 1, Some(id.clone()), depth, seen, out);
+                visit(m, &md, &callee, hop + 1, Some(id.clone()), depth, seen, memo, out);
             }
         }
     }
     for (md, f) in starts {
-        visit(m, md, f, 0, None, depth, &mut seen, &mut out);
+        visit(m, md, f, 0, None, depth, &mut seen, &mut memo, &mut out);
     }
     out
 }

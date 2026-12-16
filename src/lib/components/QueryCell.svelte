@@ -14,11 +14,12 @@
   // survives the note changing around it.
   import { onMount, tick, untrack } from "svelte";
   import * as ipc from "$lib/ipc";
-  import type { Answer, QItem, QOption, QToken, QStep, QTest, QCycle, QModule, StepDoc } from "$lib/ipc";
+  import type { Answer, QItem, QOption, QToken, QSite, QStep, QTest, QModule, StepDoc } from "$lib/ipc";
   import { model } from "$lib/stores/model.svelte";
   import { focus, type Span } from "$lib/stores/focus.svelte";
   import {
     chainSvg,
+    cycleLinks,
     cycleSvg,
     deep,
     fnId,
@@ -349,8 +350,8 @@
 
   const svg = $derived.by(() => {
     if (shape !== "graph" || !graphable || !answer) return "";
-    if (answer.kind === "steps") return stepsSvg(items, labels);
-    if (answer.kind === "cycles") return items.filter((i): i is QCycle => i.kind === "cycle").map((c) => cycleSvg(c, labels)).join("");
+    if (answer.kind === "steps") return stepsSvg(shownSteps, labels);
+    if (answer.kind === "cycles") return items.map((c, at) => (c.kind === "cycle" ? cycleSvg(c, labels, at) : "")).join("");
     if (!answer.origin) return "";
     if (byModule) return moduleSvg(groups, answer.origin, labels, outward);
     return deep(items) ? chainSvg(items, labels, fresh) : reachSvg(items, answer.origin, labels, fresh);
@@ -372,6 +373,36 @@
     return [...files.values()];
   });
   const stepsOf = $derived(items.filter((i): i is QStep => i.kind === "step"));
+  /**
+   * A flow's steps as the tree the code calls them in — and, unless asked for
+   * all, only what records something or is blind, with the steps on the way to
+   * them. Eighty steps of which fifty record nothing and lead to nothing that
+   * does was a list to wade through; the quiet ones that remain are the path.
+   */
+  let allSteps = $state(false);
+  const stepById = $derived(new Map(stepsOf.map((x) => [fnId(x.module, x.name, x.arity), x])));
+  const stepPath = $derived.by(() => {
+    const keep = new Set<string>();
+    for (const x of stepsOf) {
+      if (x.verdict === "quiet") continue;
+      let id: string | null = fnId(x.module, x.name, x.arity);
+      while (id && !keep.has(id)) {
+        keep.add(id);
+        id = stepById.get(id)?.parent ?? null;
+      }
+    }
+    return keep;
+  });
+  const shownSteps = $derived(
+    allSteps || !stepPath.size ? stepsOf : stepsOf.filter((x) => stepPath.has(fnId(x.module, x.name, x.arity))),
+  );
+  /** A step's module is said only where it changes from its caller's. */
+  const sameModule = (x: QStep) => !!x.parent && stepById.get(x.parent)?.module === x.module;
+  const kindsOf = (x: QStep) => {
+    const n = new Map<string, number>();
+    for (const g of x.signals) n.set(g.kind, (n.get(g.kind) ?? 0) + 1);
+    return [...n];
+  };
   const withCallbacks = $derived(answer?.kind === "modules" && items.some((i) => i.kind === "module" && !!i.callbacks));
   let openGroups = $state<Set<string>>(new Set());
   const toggleGroup = (m: string) => {
@@ -385,7 +416,7 @@
   const sigWord = (k: string, level: string | null) => (k === "log" ? `log · ${level ?? "log"}` : k);
   const stepWhy = (st: QStep) =>
     st.verdict === "visible"
-      ? `Records ${st.signals.map((x) => sigWord(x.kind, x.level)).join(", ")}`
+      ? `${st.module}.${st.name}/${st.arity} records:\n${st.signals.map((x) => `· ${sigWord(x.kind, x.level)} — ${x.text}`).join("\n")}${st.outside.length ? `\nand calls outside the app: ${st.outside.join(", ")}` : ""}`
       : st.verdict === "blind"
         ? `Records nothing, and calls outside the app (${st.outside.join(", ")}) — if that is slow or fails, nothing says so`
         : "Records nothing, but only passes work on inside the app";
@@ -429,16 +460,21 @@
 
   const codeify = (m: string) => esc(m).replace(/`([^`]+)`/g, "<code>$1</code>");
 
+  /** A call: its line, inside the function making it. */
+  function openSite(it: Omit<QSite, "kind">) {
+    const related = it.caller ? [{ start: it.caller.line, end: it.caller.end }] : [];
+    onopen(it.path, [{ start: it.line, end: it.line }], `${it.module}@${it.line}`, related);
+  }
+
   function open(it: QItem) {
     if (it.kind === "site") {
-      const related = it.caller ? [{ start: it.caller.line, end: it.caller.end }] : [];
-      onopen(it.path, [{ start: it.line, end: it.line }], `${it.module}@${it.line}`, related);
+      openSite(it);
     } else if (it.kind === "module") {
       onopen(it.path, it.how ? [{ start: it.line, end: it.line }] : [], it.module);
     } else if (it.kind === "test") {
       onopen(it.path, [{ start: it.line, end: it.end }], `${it.module} ${it.name}`);
     } else if (it.kind === "cycle") {
-      if (it.calls[0]) open(it.calls[0]);
+      if (it.calls[0]) openSite(it.calls[0]);
     } else {
       onopen(it.path, [{ start: it.line, end: it.end }], fnId(it.module, it.name, it.arity));
     }
@@ -505,6 +541,12 @@
     helpOpen = false;
   }
   function onWindowKey(e: KeyboardEvent) {
+    if (big && e.key === "Escape") {
+      e.stopPropagation();
+      e.preventDefault();
+      big = false;
+      return;
+    }
     if (helpOpen && e.key === "Escape") {
       e.stopPropagation();
       helpOpen = false;
@@ -518,6 +560,25 @@
   }
 
   function graphClick(e: MouseEvent) {
+    if (dragged) return void (dragged = false);
+    // A cycle: a function inside a boundary opens its code; an arrow opens the
+    // line of its call.
+    const t = e.target as Element | null;
+    const fnAt = t?.closest?.<SVGElement>("[data-fnat]");
+    const cyc = t?.closest?.<SVGElement>("[data-cyc]");
+    if (fnAt || cyc) {
+      const [i, j, end] = ((fnAt ?? cyc)!.dataset[fnAt ? "fnat" : "cyc"] ?? "").split(":");
+      const it = items[Number(i)];
+      const call = it?.kind === "cycle" ? it.calls[Number(j)] : null;
+      if (call && cyc && !fnAt) openSite(call);
+      else if (call && end === "c" && call.caller)
+        onopen(call.path, [{ start: call.caller.line, end: call.caller.end }], fnId(call.module, call.caller.name, call.caller.arity));
+      else if (call?.target.path && call.target.line && call.target.end)
+        onopen(call.target.path, [{ start: call.target.line, end: call.target.end }], fnId(call.target.module, call.target.fun, call.target.arity));
+      const n = nodeOf(e.target);
+      pin = n && pin !== n.dataset.node ? (n.dataset.node ?? null) : null;
+      return;
+    }
     const n = nodeOf(e.target);
     if (!n) return void (pin = null);
     const id = n.dataset.node ?? "";
@@ -539,6 +600,172 @@
       onopen(answer.origin.path, [], n.dataset.mod);
   }
 
+  // ---- graph: zoom ------------------------------------------------------------
+  //
+  // A graph drawn at its own size (queryGraph's `natural`) opens fitted to its
+  // box — all of it at once, never past actual size — and zooms from there; at
+  // 100% a wide one scrolls sideways. The
+  // scale is applied to the drawn <svg> directly — re-rendering the markup would
+  // drop the hover and pin classes painted on it. `null` is "fit", which follows
+  // the box as it is resized. The note's graph and the open one zoom apart.
+  let zoom = $state<number | null>(null);
+  let boxW = $state(0);
+  let bigZoom = $state<number | null>(null);
+  let bigW = $state(0);
+  let bigH = $state(0);
+  const zoomable = $derived(svg.includes("max-width:none"));
+  const graphSize = $derived.by(() => {
+    let w = 0, h = 0;
+    for (const m of svg.matchAll(/viewBox="0 0 ([\d.]+) ([\d.]+)"/g)) {
+      w = Math.max(w, Number(m[1]));
+      h += Number(m[2]);
+    }
+    return { w, h };
+  });
+  /** The scale that fits `w × h` in a box — never past actual size. */
+  const fitIn = (w: number, h: number, bw: number, bh: number) =>
+    bw > 0 && w > 0 ? Math.min(1, (bw - 4) / w, bh > 0 && h > 0 ? (bh - 4) / h : 1) : 1;
+  const scaleNow = $derived(zoom ?? fitIn(graphSize.w, 0, boxW, 0));
+  // The open graph's box has 12px of padding round the drawing.
+  const bigNow = $derived(bigZoom ?? fitIn(graphSize.w, graphSize.h, bigW - 24, bigH - 24));
+  const ZMIN = 0.25, ZMAX = 2;
+  const clampZ = (z: number) => Math.min(ZMAX, Math.max(ZMIN, Math.round(z * 100) / 100));
+
+  // Zooming holds a point still — the pointer's for ⌘-scroll, the middle of the
+  // box for the buttons — or the part you were looking at slides out of view and
+  // has to be found again. Plain, not $state: only the sizing below reads it.
+  let anchor: { host: HTMLElement; ax: number; ay: number; fx: number; fy: number } | null = null;
+  function hold(host: HTMLElement | null, ax?: number, ay?: number) {
+    if (!host) return;
+    const x = ax ?? host.clientWidth / 2, y = ay ?? host.clientHeight / 2;
+    anchor = { host, ax: x, ay: y, fx: (host.scrollLeft + x) / host.scrollWidth, fy: (host.scrollTop + y) / host.scrollHeight };
+  }
+  function zoomBy(f: number, ax?: number, ay?: number) {
+    const next = clampZ(scaleNow * f);
+    if (next === scaleNow) return;
+    hold(graphEl, ax, ay);
+    zoom = next;
+  }
+  function bigBy(f: number, ax?: number, ay?: number) {
+    const next = clampZ(bigNow * f);
+    if (next === bigNow) return;
+    hold(bigEl, ax, ay);
+    bigZoom = next;
+  }
+
+  /** Size every natural svg in `host` at `k` — or, at null, fitted to the box. */
+  function sizeGraphs(host: HTMLElement | null, k: number | null, bw: number, bh: number) {
+    for (const el of host?.querySelectorAll<SVGSVGElement>("svg.reach") ?? []) {
+      if (el.style.maxWidth !== "none") continue;
+      const vb = el.viewBox.baseVal;
+      const s = k ?? fitIn(graphSize.w, bh ? graphSize.h : 0, bw, bh);
+      el.style.width = `${vb.width * s}px`;
+      el.style.height = `${vb.height * s}px`;
+    }
+    if (host && anchor?.host === host) {
+      host.scrollLeft = anchor.fx * host.scrollWidth - anchor.ax;
+      host.scrollTop = anchor.fy * host.scrollHeight - anchor.ay;
+      anchor = null;
+    }
+  }
+  // Read zoom / the box / svg; write the drawn svg's size, never state.
+  $effect(() => {
+    const z = zoom;
+    sizeGraphs(graphEl, z, boxW, 0);
+  });
+  $effect(() => {
+    const z = bigZoom;
+    sizeGraphs(bigEl, z, bigW - 24, bigH - 24);
+  });
+
+  // Pinch, or ⌘-scroll, zooms; a plain scroll still scrolls. Not an `onwheel`
+  // attribute: Svelte makes wheel listeners passive, and a passive one cannot
+  // stop the page zooming instead.
+  function wheelZoom(el: HTMLElement | null, by: (f: number, ax?: number, ay?: number) => void) {
+    if (!el) return;
+    const wheel = (e: WheelEvent) => {
+      if (!zoomable || !(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      const r = el.getBoundingClientRect();
+      by(Math.exp(-e.deltaY * 0.01), e.clientX - r.left, e.clientY - r.top);
+    };
+    el.addEventListener("wheel", wheel, { passive: false });
+    return () => el.removeEventListener("wheel", wheel);
+  }
+  $effect(() => wheelZoom(graphEl, zoomBy));
+  $effect(() => wheelZoom(bigEl, bigBy));
+
+  // Drag empty space to move the drawing, as a canvas does — a zoomed-in graph
+  // is otherwise moved only by scrollbars. A press on a function or a call label
+  // is still a click, and the click that ends a drag is not one (it would unpin).
+  // Plain: only the handlers read it.
+  let dragged = false;
+  function panDrag(el: HTMLElement | null) {
+    if (!el) return;
+    let id: number | null = null, sx = 0, sy = 0, l = 0, t = 0;
+    const down = (e: PointerEvent) => {
+      if (e.button !== 0 || (e.target as Element | null)?.closest?.("[data-node], [data-cyc]")) return;
+      id = e.pointerId;
+      [sx, sy, l, t] = [e.clientX, e.clientY, el.scrollLeft, el.scrollTop];
+      dragged = false;
+    };
+    const move = (e: PointerEvent) => {
+      if (e.pointerId !== id) return;
+      const dx = e.clientX - sx, dy = e.clientY - sy;
+      if (!dragged) {
+        if (Math.hypot(dx, dy) < 4) return;
+        dragged = true;
+        el.setPointerCapture(e.pointerId);
+        el.classList.add("panning");
+      }
+      el.scrollLeft = l - dx;
+      el.scrollTop = t - dy;
+    };
+    const up = (e: PointerEvent) => {
+      if (e.pointerId !== id) return;
+      id = null;
+      el.classList.remove("panning");
+    };
+    el.addEventListener("pointerdown", down);
+    el.addEventListener("pointermove", move);
+    el.addEventListener("pointerup", up);
+    el.addEventListener("pointercancel", up);
+    return () => {
+      el.removeEventListener("pointerdown", down);
+      el.removeEventListener("pointermove", move);
+      el.removeEventListener("pointerup", up);
+      el.removeEventListener("pointercancel", up);
+    };
+  }
+  $effect(() => panDrag(graphEl));
+  $effect(() => panDrag(bigEl));
+
+  // ---- graph: open over the window ---------------------------------------------
+  //
+  // A big answer — a four-hop chain, a flow of sixty steps — does not read in a
+  // note's column at any zoom: fitted it is too small, at size it is a window
+  // to scroll. *Open* lays it over the window, nearly edge to edge, scrolling
+  // both ways, fitted to start. Hover still traces; clicking a function opens
+  // its code and comes back to the note, the path left pinned in the note's
+  // graph — the code is what the modal would otherwise be covering.
+  let big = $state(false);
+  let bigEl = $state<HTMLDivElement | null>(null);
+  function openBig() {
+    bigZoom = null;
+    big = true;
+  }
+  function bigClick(e: MouseEvent) {
+    if (dragged) return void (dragged = false);
+    const t = e.target as Element | null;
+    const hit = !!t?.closest?.("[data-node], [data-cyc]");
+    graphClick(e);
+    if (hit && (pin || t?.closest?.("[data-cyc], [data-fnat]"))) big = false;
+  }
+  function portal(node: HTMLElement) {
+    document.body.appendChild(node);
+    return { destroy: () => node.remove() };
+  }
+
   // Reads hover / pin / svg; writes classes on the drawn markup, never state.
   // Every path through the node lights — what leads to it and where it goes —
   // and keeps flowing while you read the code it opened.
@@ -546,10 +773,18 @@
     const id = hover ?? pin;
     const p = pin;
     svg;
-    const el = graphEl?.querySelector("svg.reach");
+    for (const host of [graphEl, bigEl]) paint(host?.querySelector("svg.reach") ?? null, id, p);
+  });
+  function paint(el: Element | null, id: string | null, p: string | null) {
     if (!el) return;
     const edges = [...el.querySelectorAll<SVGElement>(".edge")].map((e) => ({ from: e.dataset.from ?? "", to: e.dataset.to ?? "" }));
-    const lit = id ? through(edges, id) : new Set<string>();
+    // In a loop every path leads everywhere, so a cycle lights only the
+    // function's own arrows; elsewhere, every path through it.
+    const lit = !id
+      ? new Set<string>()
+      : el.classList.contains("ring")
+        ? new Set(edges.filter((x) => x.from === id || x.to === id).map((x) => `${x.from}→${x.to}`))
+        : through(edges, id);
     const on = new Set<string>(id ? [id] : []);
     el.classList.toggle("focusing", !!id);
     for (const e of el.querySelectorAll<SVGElement>(".edge, .head")) {
@@ -564,7 +799,7 @@
       n.classList.toggle("lit", !!id && on.has(n.dataset.node ?? ""));
       n.classList.toggle("pinned", !!p && n.dataset.node === p);
     }
-  });
+  }
 
   // ---- the ? card ----------------------------------------------------------
 
@@ -695,6 +930,17 @@
             <button class:on={shape === "graph"} disabled={!graphable} title={graphable ? "" : "A graph needs one module or function to draw around"} onclick={() => setShape("graph")}>Graph</button>
           </div>
         {/if}
+        {#if shape === "graph" && zoomable}
+          <div class="seg zoom">
+            <button onclick={() => zoomBy(1 / 1.25)} disabled={scaleNow <= ZMIN} title="Zoom out — or pinch, or ⌘-scroll">−</button>
+            <button class="pct" onclick={() => (zoom = 1)} title="Actual size">{Math.round(scaleNow * 100)}%</button>
+            <button onclick={() => zoomBy(1.25)} disabled={scaleNow >= ZMAX} title="Zoom in — or pinch, or ⌘-scroll">+</button>
+            <button class:on={zoom === null} onclick={() => (zoom = null)} title="Fit the whole graph to the pane">Fit</button>
+          </div>
+        {/if}
+        {#if shape === "graph" && svg}
+          <button class="openbig" onclick={openBig} title="Open the whole graph over the window">⤢ Open</button>
+        {/if}
       </div>
       <div class="res" class:whole={!!svg}>
         {#if !model.generation}
@@ -730,6 +976,7 @@
           <div
             class="graph"
             bind:this={graphEl}
+            bind:clientWidth={boxW}
             onclick={graphClick}
             onmouseover={(e) => (hover = nodeOf(e.target)?.dataset.node ?? null)}
             onmouseleave={() => (hover = null)}
@@ -772,30 +1019,49 @@
             {/each}
           {/each}
         {:else if answer?.kind === "cycles"}
+          <!-- The loop, then each link with every call that makes it — a link is
+               cut by removing all of its calls, so the count is the finding. -->
           {#each items as it, i (i)}
             {#if it.kind === "cycle"}
-              <div class="row cyc"><span class="nm">{[...it.modules, it.modules[0]].map(short).join(" → ")}</span></div>
-              {#each it.calls as c, j (j)}
-                <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-                <div class="row sub" onclick={() => open(c)}>
-                  <span class="nm">{c.caller ? `${short(c.module)}.${c.caller.name}/${c.caller.arity}` : short(c.module)} → {short(c.target.module)}.{c.target.fun}/{c.target.arity}</span>
-                  <span class="wh" title="{c.rel}:{c.line}">{fileOf(c.rel)}:{c.line}</span>
-                  {#if j === it.calls.length - 1}<span class="tag warn">closes it</span>{/if}
+              <div class="row cyc"><span class="nm" title={[...it.modules, it.modules[0]].join(" → ")}>⟳ {[...it.modules, it.modules[0]].map(short).join(" → ")}</span></div>
+              {#each cycleLinks(it) as l (l.from)}
+                <div class="row link">
+                  <span class="nm" title="{l.from} → {l.to}">{short(l.from)} <span class="ar">calls</span> {short(l.to)}</span>
+                  <span class="cnt">{l.calls.length} call{l.calls.length === 1 ? "" : "s"}</span>
                 </div>
+                {#each l.calls as { site: c, at } (at)}
+                  {@const key = `${i}:${at}`}
+                  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+                  <div class="row sub" title="{c.module}.{c.caller?.name}/{c.caller?.arity} → {c.target.module}.{c.target.fun}/{c.target.arity} — click to open the call" onclick={() => openSite(c)}>
+                    <span class="nm">{c.caller ? `${c.caller.name}/${c.caller.arity}` : "(module body)"} <span class="ar">→</span> {short(c.target.module)}.{c.target.fun}/{c.target.arity}</span>
+                    <span class="wh" title="{c.rel}:{c.line}">{fileOf(c.rel)}:{c.line}</span>
+                  </div>
+                {/each}
               {/each}
             {/if}
           {/each}
         {:else if answer?.kind === "steps"}
-          <!-- A flow's footprint: one line a step, its verdict first. -->
-          {#each stepsOf as st, i (fnId(st.module, st.name, st.arity))}
+          <!-- A flow's footprint as the tree the code calls it in: one line a
+               step, its verdict first, indented under the step that calls it. -->
+          {#if stepPath.size && stepPath.size < stepsOf.length}
+            <div class="smore">
+              {#if allSteps}
+                All {stepsOf.length} steps.
+                <button onclick={() => (allSteps = false)}>Only what records, and the way to it</button>
+              {:else}
+                What records or is blind, and the way to it — {stepsOf.length - shownSteps.length} quiet steps hidden.
+                <button onclick={() => (allSteps = true)}>Show all {stepsOf.length}</button>
+              {/if}
+            </div>
+          {/if}
+          {#each shownSteps as st (fnId(st.module, st.name, st.arity))}
             {@const sig = st.signals[0]}
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
             <div class="sline {st.verdict}" title={stepWhy(st)} onclick={() => open(st)}>
               <span class="st {st.verdict}">{st.verdict === "visible" ? "✓" : st.verdict === "blind" ? "⚠" : "–"}</span>
-              <span class="sn">{i + 1}</span>
-              <span class="sf">{short(st.module)}.{st.name}/{st.arity}</span>
+              <span class="sf" style="padding-left:{(st.hop - 1) * 16}px">{#if st.hop > 1}<span class="br">└</span>{/if}{#if !sameModule(st)}<span class="sm">{short(st.module)}.</span>{/if}{st.name}/{st.arity}</span>
               {#if st.verdict === "visible"}
-                <span class="cb s-{sig.kind}{sig.level === 'error' ? ' s-err' : ''}">{sigWord(sig.kind, sig.level)}{st.signals.length > 1 ? ` +${st.signals.length - 1}` : ""}</span>
+                <span class="cbs">{#each kindsOf(st) as [k, n] (k)}<span class="cb s-{k}{k === 'log' && st.signals.some((x) => x.kind === 'log' && x.level === 'error') ? ' s-err' : ''}">{k === "log" && n === 1 ? sigWord(k, sig.kind === "log" ? sig.level : st.signals.find((x) => x.kind === "log")?.level ?? null) : k}{n > 1 ? ` ×${n}` : ""}</span>{/each}</span>
                 <span class="sv">{sig.text}</span>
               {:else if st.verdict === "blind"}
                 <span class="cb s-blind">blind</span><span class="sv">calls {st.outside.map((o) => o.split(".").slice(-2).join(".")).join(", ")}</span>
@@ -885,6 +1151,41 @@
 </div>
 
 <svelte:window onmousedown={onWindowDown} onkeydown={onWindowKey} />
+
+{#if big && svg}
+  <div class="bigq" use:portal role="dialog" aria-label="The whole graph">
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    <div class="scrim" onclick={() => (big = false)}></div>
+    <div class="panel">
+      <header>
+        <code class="q" title={ran}>{ran}</code>
+        {#if count}<span class="n">{count}</span>{/if}
+        <span class="hint">hover traces a path · click a function to open its code</span>
+        <span class="sp"></span>
+        {#if zoomable}
+          <div class="seg zoom">
+            <button onclick={() => bigBy(1 / 1.25)} disabled={bigNow <= ZMIN} title="Zoom out — or pinch, or ⌘-scroll">−</button>
+            <button class="pct" onclick={() => (bigZoom = 1)} title="Actual size">{Math.round(bigNow * 100)}%</button>
+            <button onclick={() => bigBy(1.25)} disabled={bigNow >= ZMAX} title="Zoom in — or pinch, or ⌘-scroll">+</button>
+            <button class:on={bigZoom === null} onclick={() => (bigZoom = null)} title="Fit the whole graph to the window">Fit</button>
+          </div>
+        {/if}
+        <button class="done" onclick={() => (big = false)} title="Back to the note (esc)">Done <kbd>esc</kbd></button>
+      </header>
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+      <div
+        class="graph big"
+        bind:this={bigEl}
+        bind:clientWidth={bigW}
+        bind:clientHeight={bigH}
+        onclick={bigClick}
+        onmouseover={(e) => (hover = nodeOf(e.target)?.dataset.node ?? null)}
+        onmouseleave={() => (hover = null)}
+        onfocus={() => {}}
+      >{@html svg}</div>
+    </div>
+  </div>
+{/if}
 
 {#if guideOpen}
   <GloomLangGuide onclose={() => (guideOpen = false)} />
@@ -1287,6 +1588,10 @@
     opacity: 0.35;
     cursor: default;
   }
+  .zoom .pct {
+    min-width: 44px;
+    font-variant-numeric: tabular-nums;
+  }
   .res {
     max-height: 340px;
     overflow: auto;
@@ -1489,6 +1794,51 @@
     padding-left: 30px;
     font-size: 11.5px;
   }
+  /* A cycle's link: which module calls which, and how many calls make it. */
+  .row.link {
+    padding: 6px 12px 2px 20px;
+    cursor: default;
+  }
+  .row.link:hover {
+    background: none;
+  }
+  .row.link .nm {
+    font-weight: 600;
+  }
+  .row .ar {
+    color: var(--fg-faint);
+    font-weight: 400;
+  }
+  /* The flow's tree: indented under its caller, the module said where it changes. */
+  .sf .br {
+    margin-right: 6px;
+    color: var(--fg-faint);
+  }
+  .sf .sm {
+    color: var(--fg-faint);
+  }
+  .cbs {
+    display: flex;
+    gap: 4px;
+  }
+  .smore {
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--line-soft);
+    font-size: 11.5px;
+    color: var(--fg-dim);
+  }
+  .smore button {
+    margin-left: 6px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    cursor: pointer;
+  }
+  .smore button:hover {
+    text-decoration: underline;
+  }
   .row.sub .nm {
     color: var(--fg-dim);
   }
@@ -1523,7 +1873,7 @@
   }
   .sline {
     display: grid;
-    grid-template-columns: 20px 16px minmax(0, auto) auto minmax(0, 1fr) auto;
+    grid-template-columns: 20px minmax(0, auto) auto minmax(0, 1fr) auto;
     gap: 8px;
     align-items: center;
     padding: 5px 12px;
@@ -1561,10 +1911,6 @@
   .st.blind {
     color: #fff;
     background: var(--priv);
-  }
-  .sn {
-    font: 600 11px var(--mono);
-    color: var(--fg-faint);
   }
   .sf {
     font: 12.5px var(--mono);
@@ -1731,6 +2077,14 @@
   .graph :global(.head-cyc) {
     fill: var(--priv);
   }
+  /* The link closing the loop — the calls coming back — in its own colour, so
+     "both ways" is seen, not inferred from the arrowheads. */
+  .graph :global(.edge.cyc.back) {
+    stroke: var(--mark);
+  }
+  .graph :global(.head-cyc.back) {
+    fill: var(--mark);
+  }
   .graph :global(.edge-label) {
     font: 10px var(--mono);
     fill: var(--fg-faint);
@@ -1772,6 +2126,172 @@
   }
   .claim .s {
     color: var(--fg-dim);
+  }
+
+  /* Drawn at its own size (queryGraph's `natural`): a wide one scrolls sideways
+     here rather than shrinking its names. */
+  /* `width: 0; min-width: 100%` keeps the drawing out of the box's min-content
+     width. Without it a 1400px graph widened every flex ancestor up to the
+     pane, which pushed the right pane past the window rather than scrolling in
+     place. */
+  .graph {
+    width: 0;
+    min-width: 100%;
+    overflow-x: auto;
+  }
+  .openbig {
+    flex: none;
+    padding: 2px 8px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--bg);
+    color: var(--fg-dim);
+    font-size: 10.5px;
+    cursor: pointer;
+  }
+  .openbig:hover {
+    color: var(--fg);
+    border-color: var(--fg-faint);
+  }
+
+  /* The whole graph over the window: nearly edge to edge, because the point is
+     room — the diagram workspace is smaller since it is built in, not read. On
+     <body> (a portal), so nothing in the note clips or transforms it. */
+  .bigq {
+    position: fixed;
+    inset: 0;
+    z-index: 70;
+    display: grid;
+    place-items: center;
+    padding: 20px;
+    font-family: var(--sans);
+    color: var(--fg);
+  }
+  .bigq .scrim {
+    position: absolute;
+    inset: 0;
+    background: rgba(10, 14, 18, 0.46);
+  }
+  .bigq .panel {
+    position: relative;
+    width: 94vw;
+    height: 90vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border-radius: 12px;
+    background: var(--bg);
+    box-shadow: 0 30px 80px rgba(10, 12, 16, 0.4);
+  }
+  .bigq header {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 14px;
+    border-bottom: 1px solid var(--line-soft);
+    background: var(--bg-raised);
+    font-size: 11.5px;
+  }
+  .bigq .q {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font: 12.5px var(--mono);
+    color: var(--fg);
+  }
+  .bigq .n {
+    flex: none;
+    color: var(--fg-dim);
+    font-variant-numeric: tabular-nums;
+  }
+  .bigq .hint {
+    flex: none;
+    color: var(--fg-faint);
+  }
+  .bigq .sp {
+    flex: 1;
+  }
+  .bigq .done {
+    flex: none;
+    padding: 2px 9px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--bg);
+    color: var(--fg-dim);
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .bigq .done:hover {
+    color: var(--fg);
+    border-color: var(--fg-faint);
+  }
+  .bigq kbd {
+    margin-left: 4px;
+    font: 10px var(--mono);
+    opacity: 0.7;
+  }
+  .graph.big {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+    min-height: 0;
+    overflow: auto;
+    padding: 12px;
+  }
+  /* Centred both ways while it is smaller than the window. `margin: auto` in a
+     flex box, not `align-items`/`justify-content: center`: centring that way
+     pushes a drawing wider than the box past its left and top edges, where no
+     scrolling reaches it. Auto margins drop to zero instead, and it scrolls from
+     its start. `!important` beats the 4px margin that `natural` sets inline. */
+  .graph.big {
+    display: flex;
+    flex-direction: column;
+    cursor: grab;
+  }
+  /* A drag moves the drawing; it must not also select the names in it. */
+  .graph {
+    user-select: none;
+  }
+  .graph:global(.panning) {
+    cursor: grabbing;
+  }
+  .graph.big :global(svg.reach) {
+    flex: none;
+    max-height: none;
+    margin: auto !important;
+  }
+
+  /* The drawing's own colour is transparent. Everything in it sets its own
+     colour, and something WebKit paints in the current colour drew a 1px line
+     round the cycle graph — the text colour, so near-black, scaling with the
+     zoom. Border, outline, focus and every shape were ruled out first; turning
+     `color` green is what found it. */
+  .graph :global(svg.reach) {
+    color: transparent;
+  }
+
+  /* No focus outlines in a graph: a click focuses a function (`tabindex`) or
+     the scrolling box, and a pinned function is how a click is marked. */
+  .graph :global(*:focus),
+  .graph :global(svg),
+  .graph:focus,
+  .res:focus {
+    outline: none;
+  }
+  .graph :global([tabindex]:focus-visible .fn-hit) {
+    stroke: var(--accent);
+    stroke-width: 1.5;
+  }
+
+  /* A cycle's arrow is a way in to its call: a wide invisible stroke to aim at. */
+  .graph :global(.edge-hit) {
+    fill: none;
+    stroke: transparent;
+    stroke-width: 12;
+    pointer-events: stroke;
+    cursor: pointer;
   }
 
   /* The Woop's reach diagram, asked a question — its tokens, its rules. */

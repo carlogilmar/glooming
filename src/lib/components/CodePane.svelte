@@ -1118,6 +1118,8 @@
             class:head={focus.isHead(n)}
             class:tail={focus.isTail(n)}
             class:related={focus.isRelated(n)}
+            class:around={focus.isAround(n)}
+            class:inner={focus.isInner(n)}
             class:spec={focus.isSpec(n)}
             class:docsel={focus.isDoc(n)}
           class:leaving={focus.isLeaving(n)}
@@ -1852,6 +1854,26 @@
     background: color-mix(in srgb, var(--accent) 7%, transparent);
     box-shadow: inset 2px 0 0 color-mix(in srgb, var(--accent) 18%, transparent);
   }
+  /* A selection inside a selection — a call opened from a query: the function
+     making it is the selection, painted as one, and the call's line is a mark
+     inside it in `--read` gold, the colour this app already uses for a
+     position. As two tints of the accent the line was lost in its function.
+     Static, no breathing bar: the bar says "the top of what you selected",
+     and here that is the function's first line, not this one. */
+  .code .row.related.around {
+    background: var(--sel);
+    box-shadow: inset 2px 0 0 color-mix(in srgb, var(--accent) 30%, transparent);
+  }
+  .code .row.hit.inner,
+  .code .row.hit.head.inner {
+    animation: none;
+    background: color-mix(in srgb, var(--read) 22%, var(--code-bg));
+    box-shadow: inset 3px 0 0 var(--read);
+  }
+  .code .row.hit.inner .ln {
+    color: var(--read);
+  }
+
   /* The @spec gets its own color — it's the contract, not the body. */
   .code .row.spec {
     background: color-mix(in srgb, var(--mark) 12%, transparent);
