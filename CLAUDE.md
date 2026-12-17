@@ -861,6 +861,12 @@ empty space inside the diagram. The button is on the *picture* — an exit you h
 to go and find is what makes a filtered view feel like a trap. The empty-space exit
 is scoped to `.reachwrap`, so a click on the jump button is not silently an exit.
 
+**Macro entries are rows too.** A place that names another module of the app
+(`create :plan` → `Work · change`) is drawn beside the functions, and clicking it
+selects its span. Library modules a macro names (`Ash.Type.String`, extensions)
+are left out, as stdlib calls are. A full name of the app's own
+(`MyApp.Billing.charge(…)`, no alias) counts as a dependency like an aliased one.
+
 **Reach is the cross-file navigator.** A call landing in a module the project index
 knows is a **jump**: a named control under the diagram, `open billing.ex ↗`, opens
 it and focuses that function. The click on the dot answers "who calls this", the
@@ -1800,6 +1806,22 @@ field (`user.name`) is not a call; `mod.run()` and `apply/3` are counted as
 must never read as proof that there is none*. Calls through `import` are not
 counted at all (a bare `cast(…)` cannot be told from a local call — the reach
 diagram's rule).
+
+**A module body's macros are read too** (`dsl_walk`), not only its functions:
+a DSL-heavy module — an Ash resource, an Ecto schema, a router — writes nearly
+all of its reach outside any `def`. A module named in a macro (`change Settle`,
+`belongs_to :user, User`, `plug Auth`) is recorded as a call with an empty
+`fun` — a reference: the framework calls into it, and nothing in the source
+says which function, so `Settle.change/3 |> called_by()` stays empty rather
+than guessing. A call written in one (`change fn cs, _ -> Ledger.post(cs) end`)
+is the call it is. Each carries `at`, where it sits
+(`actions › create :settle › change`), shown where a function would be, and
+the key of its **place**: the entry it is in — the second level under a section,
+or a one-line entry at the top. `use` options (`domain: Ledger`) and module
+attributes count; typespecs and docs do not. An `alias` written above the
+`defmodule` holds inside it. A macro's call has no caller in turn, so
+`depth:` stops there, and `cycles()` leaves macros out: `belongs_to` one way and
+`has_many` back is the data's shape, not calls going round.
 
 **In a gloom it is a ` ```query ` fence** — the question, never the answer — so a
 gloom is never out of date. `markdownit.ts` renders the fence as a `.gq` mount

@@ -22,6 +22,13 @@ const KIND_WORD: Record<Ink, string> = { app: "your app", lib: "library", std: "
 /** A function's identity, as nodes and edges are keyed. */
 export const fnId = (module: string, name: string, arity: number) => `${module}.${name}/${arity}`;
 
+/** What a call reaches: `charge/2`, or nothing past the module when a macro only names it. */
+export const targetFn = (t: { fun: string; arity: number }) => (t.fun ? `${t.fun}/${t.arity}` : "");
+
+/** Where a call is written: its function, or the macro outside any function. */
+export const callerOf = (it: { caller: { name: string; arity: number } | null; at: string | null }) =>
+  it.caller ? `${it.caller.name}/${it.caller.arity}` : (it.at ?? "(module body)");
+
 /** The identity an item stands for in a graph — what a click pins. */
 export function pinOf(it: QItem): string {
   if (it.kind === "module") return it.module;
@@ -102,15 +109,14 @@ const NAME_W = 7.6, CAPS_W = 7.6, MARK_W = 7.2;
 export function listRows(items: QItem[], labels: Labels = {}): Row[] {
   return items.map((it, at) => {
     if (it.kind === "site") {
-      const [module, fn] = it.out
-        ? [it.target.module, `${it.target.fun}/${it.target.arity}`]
-        : [it.module, it.caller ? `${it.caller.name}/${it.caller.arity}` : "(module body)"];
+      const [module, fn] = it.out ? [it.target.module, targetFn(it.target)] : [it.module, it.caller ? callerOf(it) : null];
       const outside = it.out && !it.target.inProject;
+      const named = (m: string) => (it.caller || it.out ? (fn ? `${m}.${fn}` : m) : `${m} · ${callerOf(it)}`);
       return {
         at,
         branch: "",
-        name: `${L(labels, module)}.${fn}`,
-        full: `${module}.${fn}`,
+        name: named(L(labels, module)),
+        full: named(module),
         where: `${fileOf(it.rel)}:${it.line}`,
         whereFull: `${it.rel}:${it.line}`,
         tag: outside ? "outside the project" : null,
@@ -260,9 +266,9 @@ export function reachSvg(items: QItem[], origin: QOrigin, labels: Labels, fresh:
   items.forEach((it, at) => {
     const isNew = fresh.has(keyOf(it));
     if (it.kind === "site") {
-      const fn = `${it.target.fun}/${it.target.arity}`;
-      const callerKey = it.caller ? fnId(it.module, it.caller.name, it.caller.arity) : it.module;
-      const r = row(it.module, callerKey, it.caller ? `${it.caller.name}/${it.caller.arity}` : "(module body)", it.caller?.line ?? it.line, at, isNew);
+      const fn = targetFn(it.target);
+      const callerKey = it.caller ? fnId(it.module, it.caller.name, it.caller.arity) : `${it.module}:${callerOf(it)}`;
+      const r = row(it.module, callerKey, callerOf(it), it.caller?.line ?? it.line, at, isNew);
       target(it.target.module, fn, it.target.ink);
       edges.push({ from: r, to: `${it.target.module}.${fn}`, ink: it.target.ink });
     } else if (it.kind === "module" && it.how) {
@@ -581,6 +587,7 @@ export function stepsSvg(items: QItem[], labels: Labels): string {
       rel: p.rel,
       line: p.line,
       caller: { name: p.name, arity: p.arity, line: p.line, end: p.end },
+      at: null,
       target: { module: s.module, fun: s.name, arity: s.arity, inProject: true, ink: "app", path: s.path, line: s.line, end: s.end },
       out: true,
       hop: s.hop - 1,

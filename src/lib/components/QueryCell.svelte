@@ -25,11 +25,13 @@
     fnId,
     keyOf,
     listRows,
+    callerOf,
     moduleGroups,
     moduleSvg,
     pinOf,
     reachSvg,
     stepsSvg,
+    targetFn,
     through,
     treeRows,
     type Row,
@@ -996,7 +998,7 @@
               {#each g.sites as { site, at } (at)}
                 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
                 <div class="row sub" onclick={() => open(site)}>
-                  <span class="nm">{site.caller ? `${short(site.module)}.${site.caller.name}/${site.caller.arity}` : short(site.module)} → {short(site.target.module)}.{site.target.fun}/{site.target.arity}</span>
+                  <span class="nm">{site.caller ? `${short(site.module)}.${site.caller.name}/${site.caller.arity}` : site.at ? `${short(site.module)} · ${site.at}` : short(site.module)} → {short(site.target.module)}{site.target.fun ? `.${targetFn(site.target)}` : ""}</span>
                   <span class="wh" title="{site.rel}:{site.line}">{fileOf(site.rel)}:{site.line}</span>
                 </div>
               {/each}
@@ -1032,8 +1034,8 @@
                 {#each l.calls as { site: c, at } (at)}
                   {@const key = `${i}:${at}`}
                   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-                  <div class="row sub" title="{c.module}.{c.caller?.name}/{c.caller?.arity} → {c.target.module}.{c.target.fun}/{c.target.arity} — click to open the call" onclick={() => openSite(c)}>
-                    <span class="nm">{c.caller ? `${c.caller.name}/${c.caller.arity}` : "(module body)"} <span class="ar">→</span> {short(c.target.module)}.{c.target.fun}/{c.target.arity}</span>
+                  <div class="row sub" title="{c.module} · {callerOf(c)} → {c.target.module}{c.target.fun ? `.${targetFn(c.target)}` : ""} — click to open the call" onclick={() => openSite(c)}>
+                    <span class="nm">{callerOf(c)} <span class="ar">→</span> {short(c.target.module)}{c.target.fun ? `.${targetFn(c.target)}` : ""}</span>
                     <span class="wh" title="{c.rel}:{c.line}">{fileOf(c.rel)}:{c.line}</span>
                   </div>
                 {/each}

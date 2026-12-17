@@ -317,6 +317,9 @@ pub struct Site {
     pub line: u32,
     /// The function the call is written in.
     pub caller: Option<FnAt>,
+    /// Or the macro it is written in, outside any function:
+    /// `actions › create :settle › change`.
+    pub at: Option<String>,
     pub target: Target,
     /// From `reaches()`: the interesting end is the target, not the caller.
     pub out: bool,
@@ -780,8 +783,13 @@ fn site(m: &ProjectModel, f: &FileEntry, module: &ModuleInfo, c: &crate::parse::
         rel: f.rel.clone(),
         line: c.line,
         caller: fn_at(m.fns.get(&module.name), &c.caller),
+        at: c.at.clone(),
         target: {
-            let at = m.module(&c.module).and_then(|(tf, _)| {
+            let at = m.module(&c.module).and_then(|(tf, tm)| {
+                // A module named, not called: it opens at its `defmodule`.
+                if c.fun.is_empty() {
+                    return Some((tf.path.clone(), tm.line, tm.line));
+                }
                 let f = m.fns.get(&c.module)?.iter().find(|x| x.name == c.fun && x.arity == arity)?;
                 Some((tf.path.clone(), f.line, f.end))
             });
@@ -829,6 +837,10 @@ fn called_by(m: &ProjectModel, from: &Val, depth: u8) -> Vec<Item> {
                         continue;
                     }
                     out.push(Item::Site(site(m, f, module, c, false, hop)));
+                    // Written in a macro, not a function: nothing calls it in turn.
+                    if c.at.is_some() {
+                        continue;
+                    }
                     let (name, a) = c.caller.rsplit_once('/').unwrap_or((&c.caller, "0"));
                     let id = format!("{}.{}/{}", module.name, name, a);
                     if visited.insert(id) {
@@ -1010,7 +1022,10 @@ fn cycles(m: &ProjectModel, names: &[String]) -> Vec<Item> {
     let mut link: HashMap<(usize, usize), Vec<Site>> = HashMap::new();
     for (a, name) in names.iter().enumerate() {
         let Some((f, module)) = m.module(name) else { continue };
-        for c in &module.calls {
+        // A call from a macro is not a function's, and a loop of modules naming
+        // each other there (`belongs_to` one way, `has_many` back) is the
+        // design of the data, not calls going round.
+        for c in module.calls.iter().filter(|c| c.at.is_none()) {
             let Some(&b) = idx.get(c.module.as_str()) else { continue };
             if a == b {
                 continue;

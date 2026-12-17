@@ -11,9 +11,10 @@ fn short(i: &Item) -> String {
         Item::Site(s) => {
             let who = if s.out {
                 format!("{}.{}/{}", s.target.module, s.target.fun, s.target.arity)
-            } else {
-                let c = s.caller.as_ref().expect("a caller");
+            } else if let Some(c) = &s.caller {
                 format!("{}.{}/{}", s.module, c.name, c.arity)
+            } else {
+                format!("{} [{}]", s.module, s.at.as_deref().expect("a caller, or the macro it is in"))
             };
             let hop = if s.hop > 1 { format!(" (hop {})", s.hop) } else { String::new() };
             format!("{who} @{}:{}{hop}", s.rel.trim_start_matches("lib/"), s.line)
@@ -464,4 +465,29 @@ fn what_a_flow_records_and_where_it_is_blind() {
             "blind Billing.mark_paid/2 [] outside: MyApp.Repo.update",
         ]
     );
+}
+
+// ---- modules named in macros ----
+
+#[test]
+fn a_module_named_in_a_macro_is_called_from_there() {
+    let (_d, m) = shop_with(&["shop_ash"]);
+    assert_eq!(
+        ask(&m, "MyApp.Ledger.Settle |> called_by()"),
+        sorted(&["MyApp.Ledger.Journal [actions › create :post › change] @my_app/ledger/journal.ex:7"])
+    );
+    // A call written in a macro's anonymous function is a call, from the macro.
+    assert!(ask(&m, "MyApp.Billing.charge/2 |> called_by()")
+        .contains(&"MyApp.Ledger.Journal [actions › create :post › change] @my_app/ledger/journal.ex:8".to_string()));
+    assert_eq!(
+        ask(&m, "MyApp.Ledger.Journal |> reaches()"),
+        sorted(&[
+            "MyApp.Billing.charge/2 @my_app/ledger/journal.ex:8",
+            "MyApp.Ledger./0 @my_app/ledger/journal.ex:2",
+            "MyApp.Ledger.Settle./0 @my_app/ledger/journal.ex:7",
+            "MyApp.Orders./0 @my_app/ledger/journal.ex:13",
+        ])
+    );
+    // `belongs_to` one way is the data's shape, not a loop of calls.
+    assert!(ask(&m, "MyApp |> cycles()").is_empty());
 }

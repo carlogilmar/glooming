@@ -350,7 +350,9 @@
       isolated = null;
       only = only === key ? null : key;
       const line = parseInt(local.dataset.line ?? "0", 10);
-      if (line > 0) onselect?.(local.dataset.sig ?? "", line);
+      // A macro entry (`create :plan`) has no signature to look up: its span.
+      const end = parseInt(local.dataset.end ?? "0", 10);
+      if (line > 0) onselect?.(local.dataset.sig ?? "", line, end >= line ? { start: line, end } : undefined);
       return;
     }
 

@@ -125,6 +125,10 @@ pub struct ModuleInfo {
     pub functions: Vec<FnInfo>,
     /// What this module reaches outside itself.
     pub deps: Vec<Dep>,
+    /// The macro entries that reach outside the module — `create :plan`,
+    /// `belongs_to :order` — drawn in the reach beside the functions, since in
+    /// an Ash resource they are where nearly all of its reach is written.
+    pub places: Vec<Place>,
     /// A behaviour this module implements that has a view of its own — the
     /// first of a family (`use Broadway`; GenServer, Oban, Phoenix next).
     pub behaviour: Option<Behaviour>,
@@ -148,6 +152,19 @@ pub struct ModuleInfo {
     /// `@callback name(…) :: …` — what a behaviour asks of its implementers.
     #[serde(skip)]
     pub callbacks: Vec<CallbackDef>,
+}
+
+/// One entry in the module body's macros: an action, a relationship, a `plug`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Place {
+    /// `create :plan` — what is drawn.
+    pub label: String,
+    /// `create :plan@74` — what a dep's `callers` name; two `policy` blocks
+    /// share a label.
+    pub key: String,
+    pub line: u32,
+    pub end: u32,
 }
 
 /// One `@callback` of a behaviour module.
@@ -189,6 +206,12 @@ pub struct Call {
     /// something in production (`:telemetry`, `Logger`, a tracer), because the
     /// event's name or the log's message is what `signals()` shows.
     pub arg: Option<String>,
+    /// Where in the module body's macros it is written, when it is not in a
+    /// function: `actions › create :settle › change`. `caller` is then the key
+    /// of the `Place` it is in (`create :settle@12`) — no function makes it. With `fun` empty too, it is a module named there
+    /// (`change Settle`, `belongs_to :user, User`): the framework calls into
+    /// it, and nothing in the source says which function.
+    pub at: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
