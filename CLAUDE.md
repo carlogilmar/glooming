@@ -47,8 +47,10 @@ front page.
 
 > If you are a Claude session being onboarded: read this file end to end, then
 > `IMPLEMENTATION_PLAN.md` for the *why* behind each decision. This file is the
-> map; the plan is the reasoning. `README.md` is deliberately short — what it is,
-> requirements, getting started — so the detail lives here and nowhere else.
+> map; the plan is the reasoning. `README.md` is for someone using the app — what it is,
+> requirements, getting started, how to use it, and Gloom-lang's steps — so the
+> *why* lives here and nowhere else. A step added to `query/mod.rs` belongs in
+> its table too.
 >
 > **The `mockup/*.html` files are the visual contracts** — standalone,
 > dependency-free pages the real UI was built from. If a component and its
@@ -260,7 +262,7 @@ scripts/effect-audit.py        $effects that read and write the same $state
 scripts/component-audit.py     components imported but never rendered
 app-icon.png                   icon source (1024², RGBA); also copied to static/
 IMPLEMENTATION_PLAN.md         the v1 reasoning; §10 what the project model changed; §12 Gloom-lang, planned
-README.md                      one paragraph, requirements, getting started — nothing else
+README.md                      what it is, requirements, getting started, using it, Gloom-lang's steps
 
 src/
   app.css                      design tokens for light and dark; hljs → token mapping
