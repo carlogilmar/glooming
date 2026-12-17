@@ -16,8 +16,8 @@
 
 use super::kinds;
 use super::{
-    Call, CallbackDef, Dep, DepKind, FileKind, FnInfo, ModuleInfo, Outline, Range, RemoteFn,
-    TestFacts, Use, UseHow, Visibility,
+    Call, CallbackDef, Dep, DepKind, FileKind, FnInfo, ModuleInfo, Outline, Place, Range,
+    RemoteFn, TestFacts, Use, UseHow, Visibility,
 };
 use std::collections::HashMap;
 use crate::error::{AppError, AppResult};
@@ -136,11 +136,15 @@ fn module_from_call(node: Node, src: &str) -> Option<ModuleInfo> {
     let mut refs = Vec::new();
     collect_functions(body, src, &mut functions, &mut refs);
 
-    let table = alias_table(body, src);
-    let deps = resolve_deps(&table, &refs, &name);
-    let mut cx = CallCx { src, table: &table, current: &name, locals: &functions, calls: Vec::new(), unfollowed: 0 };
+    // An alias written above the `defmodule` — at the top of the file, or in
+    // the module around this one — holds inside it too.
+    let mut table = node.parent().map(|p| alias_table(p, src)).unwrap_or_default();
+    table.extend(alias_table(body, src));
+    let mut deps = resolve_deps(&table, &refs, &name);
+    let mut cx = CallCx { src, table: &table, current: &name, locals: &functions, calls: Vec::new(), unfollowed: 0, place: String::new(), places: Vec::new() };
     collect_calls(body, &mut cx);
     let (calls, unfollowed) = (cx.calls, cx.unfollowed);
+    let places = dsl_deps(&calls, cx.places, &name, &mut deps);
     let uses = collect_uses(body, src, &table);
     let callbacks = collect_callbacks(body, src);
 
@@ -155,6 +159,7 @@ fn module_from_call(node: Node, src: &str) -> Option<ModuleInfo> {
         doc_range: attribute_range(body, src, "moduledoc"),
         functions,
         deps,
+        places,
         behaviour,
         calls,
         uses,
@@ -224,7 +229,7 @@ pub fn test_facts(source: &str) -> Vec<TestFacts> {
         let mut functions = Vec::new();
         let mut refs = Vec::new();
         collect_functions(body, source, &mut functions, &mut refs);
-        let mut cx = CallCx { src: source, table: &table, current: &name, locals: &functions, calls: Vec::new(), unfollowed: 0 };
+        let mut cx = CallCx { src: source, table: &table, current: &name, locals: &functions, calls: Vec::new(), unfollowed: 0, place: String::new(), places: Vec::new() };
         collect_calls(body, &mut cx);
         let helpers = cx.calls;
         let mut suite = Suite { src: source, table: &table, module: &name, locals: &functions, helpers: &helpers, out: &mut out };
@@ -245,7 +250,7 @@ struct Suite<'a, 'o> {
 impl Suite<'_, '_> {
     /// Calls written anywhere under `node`, as the test module sees them.
     fn calls_in(&self, node: Node, skip_first_arg: bool) -> Vec<Call> {
-        let mut cx = CallCx { src: self.src, table: self.table, current: self.module, locals: self.locals, calls: Vec::new(), unfollowed: 0 };
+        let mut cx = CallCx { src: self.src, table: self.table, current: self.module, locals: self.locals, calls: Vec::new(), unfollowed: 0, place: String::new(), places: Vec::new() };
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             if child.kind() == "arguments" && skip_first_arg {
@@ -278,7 +283,7 @@ impl Suite<'_, '_> {
             }
             for n in names {
                 if let Some(f) = self.locals.iter().find(|f| f.name == n) {
-                    calls.push(Call { caller: "setup".into(), module: self.module.to_string(), fun: f.name.clone(), arity: f.arity, line: line_of(arg), arg: None });
+                    calls.push(Call { caller: "setup".into(), module: self.module.to_string(), fun: f.name.clone(), arity: f.arity, line: line_of(arg), arg: None, at: None });
                 }
             }
         }
@@ -357,7 +362,11 @@ struct CallCx<'a> {
     locals: &'a [FnInfo],
     calls: Vec<Call>,
     unfollowed: u32,
+    /// The key of the macro entry being walked; empty in a function.
+    place: String,
+    places: Vec<Place>,
 }
+
 
 /// `Repo` → `MyApp.Repo`, `Billing.Invoice` → `MyApp.Billing.Invoice`, through
 /// the first segment; anything not aliased is already a full name.
@@ -370,7 +379,8 @@ fn resolve_alias(table: &HashMap<String, String>, written: &str) -> String {
     }
 }
 
-/// Walk every def clause of a module body, with the clause's signature known.
+/// Walk every def clause of a module body, with the clause's signature known,
+/// and every macro written beside them (`actions do`, `plug`, `schema do`).
 fn collect_calls(body: Node, cx: &mut CallCx) {
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
@@ -379,11 +389,193 @@ fn collect_calls(body: Node, cx: &mut CallCx) {
                 clause_calls(child, &f.signature(), cx);
                 continue;
             }
+            dsl_walk(child, &mut Vec::new(), cx);
+        }
+        // `@transformers [AddEntry, …]` names modules too; a typespec's
+        // `Foo.t()` is a type, not a call, and docs are prose.
+        if let Some(attr) = attribute_name(child, cx.src).filter(|a| !NOT_DSL_ATTRS.contains(&a.as_str())) {
+            if let Some(operand) = field_or_nth(child, "operand", 0).and_then(arguments_of) {
+                open_place(child, format!("@{attr}"), cx);
+                dsl_walk(operand, &mut vec![format!("@{attr}")], cx);
+                cx.place.clear();
+            }
         }
         if child.kind() == "block" {
             collect_calls(child, cx);
         }
     }
+}
+
+/// Module-body calls that are not the module's design: directives, and nested
+/// modules (read as modules of their own). `use X` itself is in `uses`; the
+/// modules in its options (`domain: Ledger`, `fragments: [Passkey]`) are read.
+const NOT_DSL: &[&str] = &[
+    "defmodule", "defimpl", "defprotocol", "alias", "import", "require", "quote",
+    "defstruct", "defexception", "defoverridable", "defguard", "defguardp",
+];
+
+const NOT_DSL_ATTRS: &[&str] = &[
+    "moduledoc", "doc", "typedoc", "spec", "type", "typep", "opaque", "callback", "macrocallback",
+    "behaviour", "impl", "derive", "compile", "dialyzer", "deprecated", "external_resource",
+];
+
+/// The module's macros — an Ash resource is nearly all of them. A module named
+/// in one (`change Settle`, `belongs_to :user, User`, `plug Auth`) is recorded
+/// as a reference from where it sits, `actions › create :settle › change`; a
+/// call written in one (`change fn cs, _ -> Ledger.post(cs) end`) as the call
+/// it is, from the same place. Leaving both out read every change, check and
+/// related resource as having no callers at all.
+fn dsl_walk(node: Node, path: &mut Vec<String>, cx: &mut CallCx) {
+    match node.kind() {
+        "call" if child_of_kind(node, "dot").is_some() => {
+            let before = cx.calls.len();
+            visit_call(node, "", cx);
+            let here = path.join(" › ");
+            for c in &mut cx.calls[before..] {
+                c.at = Some(here.clone());
+                c.caller = cx.place.clone();
+            }
+            for part in [arguments_of(node), do_block(node)].into_iter().flatten() {
+                dsl_walk(part, path, cx);
+            }
+            return;
+        }
+        "call" => {
+            let Some(name) = call_target(node, cx.src) else { return };
+            if NOT_DSL.contains(&name.as_str()) || DEF_KEYWORDS.contains(&name.as_str()) {
+                return;
+            }
+            let first = arguments_of(node).and_then(|a| a.named_child(0));
+            if name == "use" {
+                let Some(args) = arguments_of(node) else { return };
+                path.push(format!("use {}", first.map_or("", |f| text(f, cx.src))));
+                let opened = cx.place.is_empty();
+                if opened {
+                    open_place(node, path.join(" "), cx);
+                }
+                let mut cursor = args.walk();
+                for opt in args.named_children(&mut cursor).skip(1) {
+                    dsl_walk(opt, path, cx);
+                }
+                if opened {
+                    cx.place.clear();
+                }
+                path.pop();
+                return;
+            }
+            let atom = first.filter(|f| f.kind() == "atom").map(|f| text(f, cx.src).to_string());
+            // What the entry is called where it is drawn: `create :plan`,
+            // `resource FulfillmentLine`, `scope "/"`.
+            let named = first.and_then(|f| match f.kind() {
+                "atom" | "string" => Some(text(f, cx.src).to_string()),
+                "alias" => Some(last_segment(text(f, cx.src)).to_string()),
+                // `policy action_type(:read)` — short enough to tell the
+                // policies apart by, and to find in the code.
+                _ => Some(text(f, cx.src)).filter(|t| t.len() <= 40 && !t.contains('\n')).map(str::to_string),
+            });
+            path.push(match &atom {
+                Some(a) => format!("{name} {a}"),
+                None => name.clone(),
+            });
+            // The entry a reference is drawn from: the second level under a
+            // section (`actions › create :plan`), or a one-line entry at the top
+            // (`plug Auth`, `field :a, Type`).
+            let opened = cx.place.is_empty() && (path.len() == 2 || (path.len() == 1 && do_block(node).is_none()));
+            if opened {
+                open_place(node, named.map_or(name.clone(), |n| format!("{name} {n}")), cx);
+            }
+            let before = cx.calls.len();
+            push_local(&name, call_arity(node, cx.src) as u8, line_of(node), "", cx);
+            let here = path.join(" › ");
+            for c in &mut cx.calls[before..] {
+                c.at = Some(here.clone());
+                c.caller = cx.place.clone();
+            }
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                dsl_walk(child, path, cx);
+            }
+            if opened {
+                cx.place.clear();
+            }
+            path.pop();
+        }
+        // `change __MODULE__.Noted` — a module nested in this one.
+        "dot" if node.named_child(0).is_some_and(|l| text(l, cx.src) == "__MODULE__")
+            && node.named_child(1).is_some_and(|r| r.kind() == "alias") =>
+        {
+            let nested = text(node.named_child(1).unwrap(), cx.src);
+            cx.calls.push(Call {
+                caller: cx.place.clone(),
+                module: format!("{}.{nested}", cx.current),
+                fun: String::new(),
+                arity: 0,
+                line: line_of(node),
+                arg: None,
+                at: Some(path.join(" › ")),
+            });
+        }
+        "alias" => {
+            let written = text(node, cx.src);
+            cx.calls.push(Call {
+                caller: cx.place.clone(),
+                module: resolve_alias(cx.table, written),
+                fun: String::new(),
+                arity: 0,
+                line: line_of(node),
+                arg: None,
+                at: Some(path.join(" › ")),
+            });
+        }
+        _ => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                dsl_walk(child, path, cx);
+            }
+        }
+    }
+}
+
+fn open_place(node: Node, label: String, cx: &mut CallCx) {
+    let range = Range::of(node);
+    // The key rides in the reach block's comma-separated callers.
+    cx.place = format!("{}@{}", label.replace(',', ";"), range.start);
+    cx.places.push(Place { label, key: cx.place.clone(), line: range.start, end: range.end });
+}
+
+/// The macros' references into the reach diagram's deps — the app's own
+/// modules only, since a resource names `Ash.Type.String` and every
+/// extension it uses, and drawn those bury it. A module named, not called, is
+/// drawn as the word that named it (`Settle · change`). Only the places that
+/// reach something are kept: forty attributes reaching nothing are a wall.
+fn dsl_deps(calls: &[Call], places: Vec<Place>, current: &str, deps: &mut Vec<Dep>) -> Vec<Place> {
+    let mut used = std::collections::HashSet::new();
+    for c in calls.iter().filter(|c| c.at.is_some() && !c.caller.is_empty()) {
+        if c.module == current || c.module.starts_with(':') || classify(&c.module, current) != DepKind::App {
+            continue;
+        }
+        let name = if c.fun.is_empty() {
+            let at = c.at.as_deref().unwrap_or("");
+            let leaf = at.rsplit(" › ").next().unwrap_or(at);
+            leaf.split(' ').next().unwrap_or(leaf).to_string()
+        } else {
+            format!("{}/{}", c.fun, c.arity)
+        };
+        let dep = match deps.iter_mut().position(|d| d.module == c.module) {
+            Some(i) => &mut deps[i],
+            None => {
+                deps.push(Dep { module: c.module.clone(), kind: DepKind::App, functions: Vec::new() });
+                deps.last_mut().expect("just pushed")
+            }
+        };
+        match dep.functions.iter_mut().find(|f| f.name == name) {
+            Some(f) if !f.callers.contains(&c.caller) => f.callers.push(c.caller.clone()),
+            Some(_) => {}
+            None => dep.functions.push(RemoteFn { name, callers: vec![c.caller.clone()] }),
+        }
+        used.insert(c.caller.clone());
+    }
+    places.into_iter().filter(|p| used.contains(&p.key)).collect()
 }
 
 /// One clause: everything except its head. `def f(a), do: x` keeps its body in
@@ -486,6 +678,7 @@ fn visit_call(node: Node, caller: &str, cx: &mut CallCx) {
             arity,
             line: line_of(node),
             arg,
+            at: None,
         });
         return;
     }
@@ -511,6 +704,7 @@ fn push_local(name: &str, arity: u8, line: u32, caller: &str, cx: &mut CallCx) {
             arity: f.arity,
             line,
             arg: None,
+            at: None,
         });
     }
 }
@@ -647,8 +841,13 @@ fn resolve_deps(table: &HashMap<String, String>, refs: &[Ref], current: &str) ->
     let mut deps: Vec<Dep> = Vec::new();
 
     for r in refs {
-        let Some(module) = table.get(&r.prefix).cloned() else {
-            continue;
+        // A full name of the app's own (`MyApp.Billing.charge(…)`, no alias)
+        // is as declared a dependency as an aliased one; Ash code writes them
+        // so more often than not.
+        let module = match table.get(&r.prefix) {
+            Some(m) => m.clone(),
+            None if r.prefix.contains('.') && classify(&r.prefix, current) == DepKind::App => r.prefix.clone(),
+            None => continue,
         };
 
         // The module itself is not a dependency of itself.
@@ -1487,6 +1686,69 @@ end
         .unwrap();
         let u: Vec<String> = o.modules[0].uses.iter().map(|u| format!("{:?} {} @{}", u.how, u.module, u.line)).collect();
         assert_eq!(u, vec!["Use Oban.Worker @2", "Behaviour MyApp.PaymentProvider @4"], "{u:?}");
+    }
+
+    #[test]
+    fn aliases_above_the_module_and_modules_in_options_and_attributes() {
+        let o = parse(
+            "alias MyApp.Snapshot.{Address, Schema}\n\
+             defmodule MyApp.Snapshot.Issuer do\n\
+               use Schema, fragments: [Address.Shared]\n\
+               @transformers [MyApp.AddEntry]\n\
+               @spec f() :: Address.t()\n\
+               field :address, Address.FeV1, :direccion\n\
+               change __MODULE__.Noted\n\
+             end",
+        )
+        .unwrap();
+        let c: Vec<String> = o.modules[0].calls.iter().map(|c| format!("{} [{}] @{}", c.module, c.at.as_deref().unwrap_or(""), c.line)).collect();
+        assert_eq!(
+            c,
+            vec![
+                "MyApp.Snapshot.Address.Shared [use Schema] @3",
+                "MyApp.AddEntry [@transformers] @4",
+                "MyApp.Snapshot.Address.FeV1 [field :address] @6",
+                "MyApp.Snapshot.Issuer.Noted [change] @7",
+            ]
+        );
+    }
+
+    #[test]
+    fn macro_entries_are_drawn_in_the_reach() {
+        let o = parse(
+            "defmodule MyApp.Route do\n\
+               actions do\n\
+                 create :plan do\n\
+                   change {MyApp.Route.Work, mode: :plan}\n\
+                   change fn cs, _ -> MyApp.Stocks.typed(cs) end\n\
+                 end\n\
+                 read :list\n\
+               end\n\
+               relationships do\n\
+                 belongs_to :order, MyApp.Orders\n\
+                 belongs_to :driver, Ash.Type.UUID\n\
+               end\n\
+               def paged, do: MyApp.Repo.all(1)\n\
+             end",
+        )
+        .unwrap();
+        let m = &o.modules[0];
+        let p: Vec<String> = m.places.iter().map(|p| format!("{} {}-{}", p.key, p.line, p.end)).collect();
+        assert_eq!(p, vec!["create :plan@3 3-6", "belongs_to :order@10 10-10"]);
+        let d: Vec<String> = m
+            .deps
+            .iter()
+            .flat_map(|d| d.functions.iter().map(move |f| format!("{}.{} <- {}", d.module, f.name, f.callers.join("|"))))
+            .collect();
+        assert_eq!(
+            d,
+            vec![
+                "MyApp.Repo.all/1 <- paged/0",
+                "MyApp.Route.Work.change <- create :plan@3",
+                "MyApp.Stocks.typed/1 <- create :plan@3",
+                "MyApp.Orders.belongs_to <- belongs_to :order@10",
+            ]
+        );
     }
 
     #[test]

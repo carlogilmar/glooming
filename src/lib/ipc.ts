@@ -40,6 +40,15 @@ export interface Dep {
   functions: RemoteFn[];
 }
 
+/** One entry in a module body's macros, drawn in the reach beside the functions. */
+export interface Place {
+  label: string;
+  /** `create :plan@74` — what a dep's callers name. */
+  key: string;
+  line: number;
+  end: number;
+}
+
 export interface ModuleInfo {
   name: string;
   line: number;
@@ -47,6 +56,8 @@ export interface ModuleInfo {
   docRange: Range | null;
   functions: FnInfo[];
   deps: Dep[];
+  /** Macro entries that reach outside — `create :plan`, `belongs_to :order`. */
+  places: Place[];
   /** A behaviour with a view of its own — `use Broadway` is the first. */
   behaviour: Behaviour | null;
 }
@@ -386,6 +397,8 @@ export interface QSite {
   line: number;
   /** The function the call is written in. */
   caller: QFnAt | null;
+  /** Or the macro it is written in: `actions › create :settle › change`. */
+  at: string | null;
   target: {
     module: string;
     fun: string;
